@@ -12,6 +12,12 @@ import { QuantityBookingAssetDialog, type QuantityBookingTarget } from "./quanti
 import { BookingReadinessPanel, BookingReadinessStatus, type ReadinessDisplay } from "@/components/booking-readiness-panel";
 import { BookingLoadingPanel } from "@/components/booking-loading-panel";
 import { BookingProfitabilityPanel } from "@/components/booking-profitability-panel";
+import { LayoutList as ComponentsTabIcon, Palette as DesignTabIcon, FileSignature as AgreementsTabIcon, ImageUp as ExecutionTabIcon } from "lucide-react";
+import { ComponentsTab } from "@/components/booking-details/components-tab";
+import { DesignTab } from "@/components/booking-details/design-tab";
+import { AgreementsTab } from "@/components/booking-details/agreements-tab";
+import { ExecutionTab } from "@/components/booking-details/execution-tab";
+import type { BookingRef } from "@/components/booking-details/shared";
 import { PhotographyProductionPanel } from "./photography-production-shared";
 import { EmployeeSelect } from "@/components/employee-select";
 import { BookingTransportPlanEditor } from "@/components/booking-transport-plan-editor";
@@ -285,6 +291,8 @@ const WAREHOUSE_STEPS = [
 const TAB_LABELS: Array<[string, string, typeof Boxes]> = [
   ["rentals", "الإيجارات المرتبطة", Boxes],
   ["overview", "نظرة عامة", Gauge],
+  ["components", "تفاصيل ومكونات الحجز", ComponentsTabIcon],
+  ["design", "التصميم والمواصفات", DesignTabIcon],
   ["products", "المنتجات", ShoppingBag],
   ["assets", "الأصول", PackageCheck],
   ["warehouse", "المستودع", Warehouse],
@@ -296,12 +304,14 @@ const TAB_LABELS: Array<[string, string, typeof Boxes]> = [
   ["tasks", "المهام", ListChecks],
   ["attendance", "الحضور", CalendarClock],
   ["documents", "المستندات", FileText],
+  ["agreements", "ملفات PDF والاتفاقات", AgreementsTabIcon],
+  ["execution", "توثيق التنفيذ", ExecutionTabIcon],
   ["group-photos", "لقطات جماعية", Camera],
   ["activity", "النشاط والتايملاين", History],
 ];
 
 // The tabs people open daily stay in view; the rest sit under «المزيد».
-const PRIMARY_TABS = new Set(["overview", "products", "assets", "warehouse", "finance", "tasks", "documents"]);
+const PRIMARY_TABS = new Set(["overview", "components", "products", "assets", "warehouse", "finance", "agreements", "tasks", "documents"]);
 
 const SERVICE_LABELS: Record<string, string> = { kosha: "الكوشة", photography: "التصوير", sound: "الصوت", flowers: "الورد", gifts: "الهدايا والتوزيعات", graduation: "التخرج", led: "شاشات LED", transportation: "النقل", decorations: "الديكور" };
 const SERVICE_ICONS: Record<string, typeof Truck> = { kosha: Crown, photography: Camera, sound: Speaker, flowers: Flower2, gifts: Gift, graduation: GraduationCap, led: MonitorPlay, transportation: Truck, decorations: PartyPopper };
@@ -495,6 +505,8 @@ export function BookingOperationsWorkspace({ booking, onEdit, onAddServices }: {
   const queryClient = useQueryClient();
   const { toast } = useToast();
   const base = `/admin/booking-operations/${booking.source}/${booking.id}`;
+  // What the booking-details tabs need to print and share documents.
+  const detailsBooking: BookingRef = { source: booking.source, id: booking.id, number: booking.number, customerName: booking.customerName, phone: booking.phone, eventDate: booking.eventDate || null };
   const eventType = booking.eventType ?? readBookingEventType(booking.source, booking.raw);
   const key = ["admin", "booking-operations", booking.source, booking.id];
   const [tab, setTab] = useState("overview");
@@ -701,6 +713,10 @@ export function BookingOperationsWorkspace({ booking, onEdit, onAddServices }: {
       <TabsContent value="attendance"><BookingAttendancePanel source={booking.source} bookingId={booking.id} eventDate={booking.eventDate ?? null} /></TabsContent>
       <TabsContent value="tasks"><TasksTab base={base} queryKey={key} entityType={booking.source === "kosha" ? "kosha_booking" : "service_order"} entityId={booking.id} /></TabsContent>
       <TabsContent value="documents"><DocumentsTab base={base} queryKey={key} entityType={booking.source === "kosha" ? "kosha_booking" : "service_order"} entityId={booking.id} /></TabsContent>
+      <TabsContent value="components"><ComponentsTab base={base} booking={detailsBooking} /></TabsContent>
+      <TabsContent value="design"><DesignTab base={base} booking={detailsBooking} /></TabsContent>
+      <TabsContent value="agreements"><AgreementsTab base={base} booking={detailsBooking} /></TabsContent>
+      <TabsContent value="execution"><ExecutionTab base={base} booking={detailsBooking} /></TabsContent>
       <TabsContent value="group-photos"><div className="ajn-op-tab-stack">
     <GroupAttendeesCard attendees={attendees.data?.attendees ?? []} adding={addAttendee.isPending} removingId={removeAttendee.isPending ? (removeAttendee.variables as string) : null} onAdd={(payload) => addAttendee.mutate(payload)} onRemove={(id) => removeAttendee.mutate(id)} onCollect={(id, collected) => collectAttendee.mutate({ id, collected })} onPrint={printAttendeeReceipt} onPrintSheet={printAttendeesSheet} onPostCollected={() => postCollected.mutate()} posting={postCollected.isPending} />
       {booking.source === "service" ? <BookingGroupPhotos bookingId={booking.id} /> : null}</div></TabsContent>

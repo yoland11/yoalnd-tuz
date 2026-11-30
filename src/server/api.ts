@@ -526,7 +526,8 @@ import {
   completeStandalonePreparationTask,
   readPreparationAvailability,
 } from "@/server/preparation-requests";
-import { appendManualPreparationItems, preparationItemsHash } from "@/server/booking-preparation";
+import { appendManualPreparationItems, classifyDepartment, preparationItemsHash } from "@/server/booking-preparation";
+import { handleBookingDetails, handleBookingTemplates } from "@/server/booking-details";
 import {
   assetSaleEligibility,
   calculateAssetSaleOutcome,
@@ -1072,6 +1073,13 @@ export const ALL_PERMISSIONS = [
   "albums.manage",
   "albums.financials",
   "albums.deliver",
+  "booking_components_manage",
+  "booking_costs_view",
+  "booking_agreements_manage",
+  "booking_agreements_approve",
+  "booking_signatures_view",
+  "booking_templates_manage",
+  "booking_execution_review",
   "graduation",
   // Granular graduation permissions (kept separate from the "graduation"
   // module gate). The module gate implies all of these — see hasPermission —
@@ -34193,6 +34201,103 @@ async function bookingProfitabilityEndpoint(req:NextRequest,ref:{source:"kosha"|
   }
 }
 
+/**
+ * Products for a booking's pickers, with date-aware availability for the
+ * booking's own period (this booking excluded). Used by the products/assets
+ * tabs, the visual catalog and the components availability check.
+ */
+async function bookingCatalogData(
+  reference: BookingOperationsReference,
+  options: { q?: string; ids?: number[]; category?: string | null; assetsOnly?: boolean; limit?: number; offset?: number; withCategories?: boolean; withCosts?: boolean },
+) {
+  const q = String(options.q ?? "").trim();
+  const filters: any[] = [eq(productsTable.isActive, true)];
+  if (q)
+    filters.push(
+      or(
+        ilike(productsTable.nameAr, `%${q}%`),
+        ilike(productsTable.name, `%${q}%`),
+        ilike(productsTable.barcode, `%${q}%`),
+      ),
+    );
+  if (options.ids?.length) filters.push(inArray(productsTable.id, options.ids));
+  if (options.category) filters.push(eq(productsTable.category, options.category));
+  if (options.assetsOnly)
+    filters.push(sql`(${productsTable.isRental} = true OR EXISTS (SELECT 1 FROM asset_profiles ap WHERE ap.product_id = ${productsTable.id}))`);
+  const limit = options.ids?.length ? options.ids.length : options.limit ?? 40;
+  const [products, totalRows, categoryRows] = await Promise.all([
+    db.query.productsTable.findMany({
+      where: and(...filters),
+      limit,
+      offset: options.ids?.length ? 0 : options.offset ?? 0,
+      orderBy: [desc(productsTable.updatedAt)],
+    }),
+    db.select({ count: sql<number>`count(*)::int` }).from(productsTable).where(and(...filters)),
+    options.withCategories
+      ? db.execute(sql`SELECT DISTINCT category FROM products WHERE is_active = true AND category IS NOT NULL AND category <> '' ORDER BY category LIMIT 100`)
+      : Promise.resolve(null),
+  ]);
+  const profiles = products.length
+    ? await db.query.assetProfilesTable.findMany({
+        where: inArray(
+          assetProfilesTable.productId,
+          products.map((row) => row.id),
+        ),
+      })
+    : [];
+  const profileMap = new Map(profiles.map((row) => [row.productId, row]));
+  const catalogQuantity = await quantityProfilesFor(
+    db,
+    products.map((row) => row.id),
+  );
+  const safeMedia = (value: unknown) => {
+    const url = String(value ?? "").trim();
+    return /^(https?:\/\/|\/)/i.test(url) ? url : null;
+  };
+  const data = await Promise.all(
+    products.map(async (product: any) => {
+      const quantityProfile = catalogQuantity.get(product.id);
+      const quantity = quantityProfile
+        ? (
+            await quantityAvailability(db, {
+              productId: product.id,
+              day: bookingDay(reference.eventDate),
+              exclude: { source: reference.entityType, bookingId: reference.id },
+              buckets: bucketsOf(quantityProfile, product.stock),
+              interval:bookingResourceOccupancy(reference.operations,reference.eventDate),
+            })
+          ).availability
+        : null;
+      const colors = Array.isArray(product.colors)
+        ? product.colors.map((color: any) => (typeof color === "string" ? color : color?.name)).filter(Boolean)
+        : [];
+      return {
+        id: product.id,
+        name: product.nameAr || product.name,
+        barcode: product.barcode ?? null,
+        price: Number(product.price ?? 0),
+        category: product.category ?? null,
+        isRental: Boolean(product.isRental),
+        isAsset: Boolean(profileMap.get(product.id) || product.isRental),
+        profileStatus: profileMap.get(product.id)?.status ?? null,
+        ...(await getProductStockSummary(product, { excludeSource: { type: reference.entityType, id: reference.id } })),
+        trackingMode: quantityProfile ? "quantity" : "individual",
+        unitOfMeasure: quantityProfile?.unit ?? null,
+        // Date-aware for this booking's day; replaces the plain stock figure.
+        ...(quantity ? { available: quantity.available, reserved: quantity.committed } : {}),
+        imageUrl: safeMedia(Array.isArray(product.images) ? product.images[0] : null),
+        colors,
+        ...(options.withCosts ? { costPrice: Number(product.costPrice ?? 0) } : {}),
+      };
+    }),
+  );
+  return {
+    data,
+    total: Number(totalRows[0]?.count ?? data.length),
+    ...(categoryRows ? { categories: (((categoryRows as any).rows ?? []) as Array<{ category: string }>).map((row) => row.category) } : {}),
+  };
+}
+
 async function handleBookingOperations(
   req: NextRequest,
   parts: string[],
@@ -34229,6 +34334,12 @@ async function handleBookingOperations(
     "booking_penalty_pay",
     "booking_penalty_reverse",
     "booking_penalty_report",
+    "booking_components_manage",
+    "booking_costs_view",
+    "booking_agreements_manage",
+    "booking_agreements_approve",
+    "booking_signatures_view",
+    "booking_execution_review",
     ...(parts[4]==="preparation"?["preparation_view","preparation_manage","preparation_assign"] as Permission[]:[]),
   ]);
   let auth: AdminUser;
@@ -34308,6 +34419,53 @@ async function handleBookingOperations(
   const reference = await loadBookingOperationsReference(source, id);
   if (!reference) return error("الحجز غير موجود", 404);
   const method = req.method;
+
+  // Booking details (components, design, agreements, execution); names resolved only when requested.
+  if (resource === "components" || resource === "design" || resource === "agreements" || resource === "execution") {
+    const actorName = auth.fullName || auth.username;
+    return handleBookingDetails(
+      req,
+      parts,
+      { source: reference.source as "kosha" | "service", entityType: reference.entityType, id: reference.id, row: reference.row as any, details: reference.details, operations: reference.operations, eventDate: reference.eventDate },
+      { id: auth.id, name: actorName },
+      {
+        can: (...permissions) => can(...(permissions as Permission[])),
+        // The existing asset action: same availability checks, row locks and audit as the assets tab.
+        reserveAsset: async (productId, quantity) => {
+          const input = BookingAssetActionSchema.parse({ mode: "reserve", productId, quantity, confirmation: true });
+          const response = await withQuantityAssetErrors(() => executeBookingAssetAction(req, auth, reference, input));
+          const payload: any = await response.clone().json().catch(() => ({}));
+          return { ok: response.ok, status: response.status, message: String(payload?.message ?? payload?.error ?? "") };
+        },
+        // The existing token-protected preparation items, under the booking row lock.
+        appendPreparation: (token, items) =>
+          db.transaction(async (tx) => {
+            const locked = (await tx.execute(reference.source === "kosha"
+              ? sql`SELECT booking_details AS details FROM kosha_bookings WHERE id = ${reference.id} AND archived_at IS NULL FOR UPDATE`
+              : sql`SELECT custom_fields AS details FROM service_orders WHERE id = ${reference.id} AND archived_at IS NULL FOR UPDATE`)).rows?.[0] as any;
+            if (!locked) throw new Error("الحجز غير موجود");
+            const details = (locked.details ?? {}) as Record<string, any>;
+            const operations = bookingOperationsState(details);
+            const drafts = items.map((item) => ({
+              source: "custom" as const, productId: null, name: item.name,
+              department: item.department && item.department !== "other" ? item.department : classifyDepartment(item.name),
+              quantity: item.quantity, infoOnly: false, sku: null, note: item.note,
+            }));
+            const next = appendManualPreparationItems(operations, token, drafts, auth.id);
+            if (!next.added) return { added: false };
+            await saveBookingOperations({ ...reference, details, operations }, next.operations, tx as any);
+            await addEntityTimeline({ entityType: reference.entityType, entityId: reference.id, type: "preparation_items_from_components", title: "إنشاء قائمة التجهيز من مكونات الحجز", body: `${drafts.length} عنصر`, actor: actor(auth) });
+            return { added: true };
+          }),
+        availability: async (ids) => {
+          const { data } = await bookingCatalogData(reference, { ids });
+          return new Map(data.map((item: any) => [Number(item.id), { available: Number(item.available ?? 0), reserved: Number(item.reserved ?? 0), isAsset: Boolean(item.isAsset), trackingMode: String(item.trackingMode) }]));
+        },
+        operationalAssets: () => bookingOperationAssets(reference) as Promise<any[]>,
+        timeline: (type, title, body, metadata) => addEntityTimeline({ entityType: reference.entityType, entityId: reference.id, type, title, body: body ?? null, actor: actor(auth), metadata }),
+      },
+    );
+  }
 
   if (resource === "kosha-equipment") {
     if (!can("booking_assets_manage", "booking_products_manage")) return error("ليس لديك صلاحية إدارة معدات الحجز",403);
@@ -34508,67 +34666,20 @@ async function handleBookingOperations(
   }
 
   if (resource === "catalog" && method === "GET") {
-    const q = String(req.nextUrl.searchParams.get("q") ?? "").trim();
-    const filters: any[] = [eq(productsTable.isActive, true)];
-    if (q)
-      filters.push(
-        or(
-          ilike(productsTable.nameAr, `%${q}%`),
-          ilike(productsTable.name, `%${q}%`),
-          ilike(productsTable.barcode, `%${q}%`),
-        ),
-      );
-    const products = await db.query.productsTable.findMany({
-      where: and(...filters),
-      limit: 40,
-      orderBy: [desc(productsTable.updatedAt)],
-    });
-    const profiles = products.length
-      ? await db.query.assetProfilesTable.findMany({
-          where: inArray(
-            assetProfilesTable.productId,
-            products.map((row) => row.id),
-          ),
-        })
-      : [];
-    const profileMap = new Map(profiles.map((row) => [row.productId, row]));
-    const catalogQuantity = await quantityProfilesFor(
-      db,
-      products.map((row) => row.id),
-    );
-    const data = await Promise.all(
-      products.map(async (product: any) => {
-        const quantityProfile = catalogQuantity.get(product.id);
-        const quantity = quantityProfile
-          ? (
-              await quantityAvailability(db, {
-                productId: product.id,
-                day: bookingDay(reference.eventDate),
-                exclude: { source: reference.entityType, bookingId: reference.id },
-                buckets: bucketsOf(quantityProfile, product.stock),
-                interval:bookingResourceOccupancy(reference.operations,reference.eventDate),
-              })
-            ).availability
-          : null;
-        return {
-          id: product.id,
-          name: product.nameAr || product.name,
-          barcode: product.barcode ?? null,
-          price: Number(product.price ?? 0),
-          category: product.category ?? null,
-          isRental: Boolean(product.isRental),
-          isAsset: Boolean(profileMap.get(product.id) || product.isRental),
-          profileStatus: profileMap.get(product.id)?.status ?? null,
-          ...(await getProductStockSummary(product, { excludeSource: { type: reference.entityType, id: reference.id } })),
-          trackingMode: quantityProfile ? "quantity" : "individual",
-          unitOfMeasure: quantityProfile?.unit ?? null,
-          // Date-aware for this booking's day; replaces the plain stock figure.
-          ...(quantity ? { available: quantity.available, reserved: quantity.committed } : {}),
-        };
+    const params = req.nextUrl.searchParams;
+    return json(
+      await bookingCatalogData(reference, {
+        q: String(params.get("q") ?? "").trim(),
+        category: String(params.get("category") ?? "").trim() || null,
+        assetsOnly: params.get("assets") === "1",
+        limit: Math.min(60, Math.max(1, Number(params.get("limit")) || 40)),
+        offset: Math.max(0, Number(params.get("offset")) || 0),
+        withCategories: params.get("categories") === "1",
+        withCosts: can("booking_costs_view", "booking_finance_view"),
       }),
     );
-    return json({ data });
   }
+
 
   if (resource === "products") {
     if (method === "GET") {
@@ -41007,6 +41118,14 @@ async function handleAdmin(
 
   const bookingOperations = await handleBookingOperations(req, parts, section);
   if (bookingOperations) return bookingOperations;
+
+  if (section === "booking-templates") {
+    const templateAuth = await requireAnyPermission(req, ["bookings", "orders", "booking_templates_manage", "booking_components_manage"] as Permission[]);
+    if (isResponse(templateAuth)) return templateAuth;
+    const canTemplate = (...permissions: string[]) =>
+      templateAuth.role === "admin" || templateAuth.role === "manager" || hasPermission(templateAuth, "bookings") || permissions.some((permission) => hasPermission(templateAuth, permission as Permission));
+    return handleBookingTemplates(req, parts, { id: templateAuth.id, name: templateAuth.fullName || templateAuth.username }, canTemplate);
+  }
 
   if (section === "albums") {
     const albumUser = await getAdminUser(req);

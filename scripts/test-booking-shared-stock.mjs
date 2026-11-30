@@ -37,7 +37,10 @@ assert.match(products, /getProductStockSummary\(product, \{ excludeSource: \{ ty
 assert.match(products, /variants: \(stock\?\.variants \?\? \[\]\)\.map/, "each line carries its variants");
 assert.match(products, /category: stock\?\.category \?\? null/);
 const catalog = slice('if (resource === "catalog" && method === "GET") {', 'if (resource === "products") {');
-assert.match(catalog, /getProductStockSummary\(product, \{ excludeSource: \{ type: reference\.entityType, id: reference\.id \} \}\)/);
+// The catalog (pickers + visual booking catalog) is one shared function; it must exclude this booking's own holds.
+assert.match(catalog, /await bookingCatalogData\(reference, \{/);
+const catalogData = slice("async function bookingCatalogData(", "async function handleBookingOperations(");
+assert.match(catalogData, /getProductStockSummary\(product, \{ excludeSource: \{ type: reference\.entityType, id: reference\.id \} \}\)/);
 
 // 4. The products tab lists every search result and does not depend on the search for a line's variants.
 assert.doesNotMatch(workspace, /catalog\.data\?\.data\?\.slice\(0, 8\)/, "the store picker is not capped at 8 results");

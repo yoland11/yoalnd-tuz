@@ -1,0 +1,118 @@
+import { boolean, integer, jsonb, numeric, pgTable, serial, text, timestamp, varchar } from "drizzle-orm/pg-core";
+import { productsTable } from "./products";
+import { staffTable } from "./staff";
+
+/**
+ * Smart booking details (migration 0142_booking_details_agreements.sql).
+ * `booking_source` + `booking_id` point at kosha_bookings or service_orders,
+ * the same polymorphic link the booking workspace already uses.
+ */
+export const bookingComponentsTable = pgTable("booking_components", {
+  id: serial("id").primaryKey(),
+  bookingSource: varchar("booking_source", { length: 10 }).notNull(),
+  bookingId: integer("booking_id").notNull(),
+  serviceGroup: varchar("service_group", { length: 30 }).notNull().default("kosha"),
+  kind: varchar("kind", { length: 10 }).notNull().default("manual"),
+  productId: integer("product_id").references(() => productsTable.id, { onDelete: "set null" }),
+  templateId: integer("template_id"),
+  name: text("name").notNull(),
+  code: varchar("code", { length: 80 }),
+  imageUrl: text("image_url"),
+  category: text("category"),
+  color: text("color"),
+  size: text("size"),
+  quantity: numeric("quantity", { precision: 12, scale: 2 }).notNull().default("1"),
+  unitPrice: numeric("unit_price", { precision: 14, scale: 2 }).notNull().default("0"),
+  unitCost: numeric("unit_cost", { precision: 14, scale: 2 }).notNull().default("0"),
+  specs: text("specs"),
+  customerNote: text("customer_note"),
+  internalNote: text("internal_note"),
+  attachments: jsonb("attachments").$type<Array<{ url: string }>>().notNull().default([]),
+  showInCustomerPdf: boolean("show_in_customer_pdf").notNull().default(true),
+  showPriceInPdf: boolean("show_price_in_pdf").notNull().default(false),
+  sortOrder: integer("sort_order").notNull().default(0),
+  requestKey: varchar("request_key", { length: 160 }),
+  createdBy: integer("created_by").references(() => staffTable.id, { onDelete: "set null" }),
+  createdByName: text("created_by_name"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+export const bookingTemplatesTable = pgTable("booking_templates", {
+  id: serial("id").primaryKey(),
+  name: text("name").notNull(),
+  category: text("category"),
+  description: text("description"),
+  mainImage: text("main_image"),
+  images: jsonb("images").$type<string[]>().notNull().default([]),
+  palette: jsonb("palette").$type<string[]>().notNull().default([]),
+  components: jsonb("components").$type<Array<Record<string, unknown>>>().notNull().default([]),
+  specs: jsonb("specs").$type<Record<string, string>>().notNull().default({}),
+  defaultPrice: numeric("default_price", { precision: 14, scale: 2 }).notNull().default("0"),
+  estimatedCost: numeric("estimated_cost", { precision: 14, scale: 2 }).notNull().default("0"),
+  installationNotes: text("installation_notes"),
+  sourceBooking: varchar("source_booking", { length: 40 }),
+  isActive: boolean("is_active").notNull().default(true),
+  createdBy: integer("created_by").references(() => staffTable.id, { onDelete: "set null" }),
+  createdByName: text("created_by_name"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+export const bookingDesignSpecsTable = pgTable("booking_design_specs", {
+  id: serial("id").primaryKey(),
+  bookingSource: varchar("booking_source", { length: 10 }).notNull(),
+  bookingId: integer("booking_id").notNull(),
+  specs: jsonb("specs").$type<Record<string, string>>().notNull().default({}),
+  images: jsonb("images").$type<Record<string, string[]>>().notNull().default({}),
+  updatedBy: integer("updated_by").references(() => staffTable.id, { onDelete: "set null" }),
+  updatedByName: text("updated_by_name"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+export const bookingAgreementsTable = pgTable("booking_agreements", {
+  id: serial("id").primaryKey(),
+  bookingSource: varchar("booking_source", { length: 10 }).notNull(),
+  bookingId: integer("booking_id").notNull(),
+  docType: varchar("doc_type", { length: 20 }).notNull(),
+  versionNo: integer("version_no").notNull(),
+  status: varchar("status", { length: 20 }).notNull().default("draft"),
+  reason: text("reason"),
+  snapshot: jsonb("snapshot").$type<Record<string, unknown>>().notNull(),
+  fileUrl: text("file_url"),
+  fileName: text("file_name"),
+  fileChecksum: varchar("file_checksum", { length: 128 }),
+  fileSize: integer("file_size"),
+  signedFileUrl: text("signed_file_url"),
+  signedChecksum: varchar("signed_checksum", { length: 128 }),
+  signatureUrl: text("signature_url"),
+  signerName: text("signer_name"),
+  approvedAt: timestamp("approved_at"),
+  approvedBy: integer("approved_by").references(() => staffTable.id, { onDelete: "set null" }),
+  approvedByName: text("approved_by_name"),
+  createdBy: integer("created_by").references(() => staffTable.id, { onDelete: "set null" }),
+  createdByName: text("created_by_name"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const bookingExecutionReportsTable = pgTable("booking_execution_reports", {
+  id: serial("id").primaryKey(),
+  bookingSource: varchar("booking_source", { length: 10 }).notNull(),
+  bookingId: integer("booking_id").notNull(),
+  status: varchar("status", { length: 20 }).notNull().default("draft"),
+  photos: jsonb("photos").$type<Array<{ url: string; caption: string | null }>>().notNull().default([]),
+  missingComponents: jsonb("missing_components").$type<Array<{ componentId: number | null; name: string; quantity: number }>>().notNull().default([]),
+  replacements: text("replacements"),
+  notes: text("notes"),
+  completedAt: timestamp("completed_at"),
+  submittedBy: integer("submitted_by").references(() => staffTable.id, { onDelete: "set null" }),
+  submittedByName: text("submitted_by_name"),
+  submittedAt: timestamp("submitted_at"),
+  reviewedBy: integer("reviewed_by").references(() => staffTable.id, { onDelete: "set null" }),
+  reviewedByName: text("reviewed_by_name"),
+  reviewedAt: timestamp("reviewed_at"),
+  reviewNote: text("review_note"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});

@@ -67,3 +67,4 @@ export * from "./attendance";
 export * from "./customer-followups";
 export * from './event-messaging';
 export * from "./albums";
+export * from "./booking-details";

@@ -38,8 +38,8 @@ assert.ok(branch < locked.indexOf("assetConflictForBooking("), "quantity branch 
 assert.ok(branch < locked.indexOf("insert(equipmentCustodyTable)"), "quantity branch runs before per-piece custody");
 assert.equal(
   (api.match(/withQuantityAssetErrors\(\(\) =>\s*executeBookingAssetAction\(/g) ?? []).length,
-  2,
-  "both booking asset callers convert rule errors after rollback",
+  3,
+  "all booking asset callers (assets tab, scan desk, booking components reserve) convert rule errors after rollback",
 );
 assert.match(api, /bookingAssetActionReportsProblem\(input\) &&\s*!can\("asset_damage_record"\)/);
 assert.match(api, /requestId: z\.string\(\)\.trim\(\)\.min\(8\)\.max\(80\)\.optional\(\)/);
