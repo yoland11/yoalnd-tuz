@@ -126,4 +126,21 @@ const ui = ["components-tab", "design-tab", "agreements-tab", "execution-tab", "
 assert.ok(!/<input[^>]*type="date"/.test(ui), "dates use the shared DateField");
 assert.match(ui, /لا يُسجَّل الملف كمُرسل تلقائياً/, "sharing never claims delivery");
 
+// ── Agreement PDFs (and album files) upload as documents, not only as images ──
+const apiSource = read("src/server/api.ts");
+const helperStart = apiSource.indexOf("function isTaskFileFolder(");
+const helperEnd = apiSource.indexOf("function imageUploadPath(", helperStart);
+assert.ok(helperStart > 0 && helperEnd > helperStart, "the upload folder rule exists");
+const helperJs = apiSource.slice(helperStart, helperEnd).replace(/\/\*\*[\s\S]*?\*\//g, "").replace(/\((folder|path): string\): boolean/g, "($1)");
+const uploadFolders = new Function(`${helperJs}; return { isTaskFileFolder, isTaskFilePath };`)() as { isTaskFileFolder: (folder: string) => boolean; isTaskFilePath: (path: string) => boolean };
+for (const folder of ["uploads/tasks", "uploads/albums", "uploads/bookings/service-193/agreements", "uploads/bookings/kosha-7/agreements/signatures", "uploads/bookings/kosha-7/execution"])
+  assert.ok(uploadFolders.isTaskFileFolder(folder), `documents allowed in ${folder}`);
+for (const folder of ["products", "uploads", "uploads/bookings", "uploads/bookings/other-1/x", "uploads/bookings/service-1/../x", "settings/logo", "kosha"])
+  assert.ok(!uploadFolders.isTaskFileFolder(folder), `images only in ${folder}`);
+assert.ok(uploadFolders.isTaskFilePath("uploads/bookings/service-193/agreements/ab/abcd-original.pdf"));
+assert.ok(!uploadFolders.isTaskFilePath("products/ab/abcd-original.pdf"));
+assert.match(apiSource, /const taskFile = Boolean\(folder\) && isTaskFileFolder\(folder!\);/);
+assert.equal((apiSource.match(/isTaskFilePath\(session\.path\)/g) ?? []).length, 2, "the first chunk and the final check use the same folder rule");
+assert.match(read("src/components/booking-details/agreements-tab.tsx"), /const folder = `uploads\/bookings\/\$\{booking\.source\}-\$\{booking\.id\}\/agreements`/);
+
 console.log("PASS booking details: 10 services, 14 specs, customer copy without costs/internal notes, repeated table headers, signed copy, crew/warehouse documents, version diff, safe file names, WhatsApp text, additive 0142, reuse of asset reservation/preparation/catalog, immutable versions, permissions and tabs");

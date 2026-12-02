@@ -4,9 +4,10 @@ import { toast } from "sonner";
 import { Link } from "wouter";
 import {
   AlertTriangle, CalendarDays, CheckCircle2, ChevronDown, ClipboardCheck, ClipboardList,
-  Loader2, Package, PackageSearch, Plus, Printer, Search, ShoppingCart, Trash2, UserRound, X,
+  ImageOff, Loader2, Package, PackageSearch, Plus, Printer, Search, ShoppingCart, Trash2, UserRound, X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { exportReport, type ReportColumn } from "@/lib/pdf-report";
 import { printStandaloneDocument } from "@/lib/pdf";
@@ -34,7 +35,19 @@ type PrepItem = {
   required: number; totalStock: number; reservedByOthers: number; available: number; shortfall: number; status: string;
   assigneeName: string | null; assigneeId?: number | null; priority: string; deadline: string | null; note: string | null; purchaseRequested: boolean; evidenceCount: number;
   manual?: boolean; infoOnly?: boolean; preparationState?:string|null;stockIssued?:boolean;availabilityKnown?: boolean;
+  /** The product's first picture (asked for with ?images=1). */
+  imageUrl?: string | null;
 };
+
+/** Product picture beside a preparation line; tapping it opens a larger view. Lines without a product get a list mark. */
+function PrepItemThumb({ item, onOpen }: { item: PrepItem; onOpen: (image: { src: string; name: string }) => void }) {
+  const [failed, setFailed] = React.useState(false);
+  React.useEffect(() => setFailed(false), [item.imageUrl]);
+  const tile = "grid h-11 w-11 shrink-0 place-items-center overflow-hidden rounded-md border border-border/50 bg-muted/40 text-muted-foreground";
+  if (!item.imageUrl || failed)
+    return <span className={tile} title={item.productId ? "لا توجد صورة للمنتج" : undefined} aria-hidden="true">{item.productId ? <ImageOff className="h-4 w-4 opacity-60" /> : <ClipboardList className="h-4 w-4 opacity-60" />}</span>;
+  return <button type="button" className={`${tile} cursor-zoom-in bg-background transition-[transform,border-color] duration-150 ease-out hover:border-primary/60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary active:scale-[0.96]`} onClick={() => onOpen({ src: item.imageUrl!, name: item.name })} aria-label={`تكبير صورة ${item.name}`}><img src={item.imageUrl} alt="" loading="lazy" decoding="async" className="h-full w-full object-cover" onError={() => setFailed(true)} /></button>;
+}
 type PrepDetail = { source: string; id: number; items: PrepItem[]; rollup: Rollup };
 
 
@@ -80,7 +93,7 @@ export function PreparationDetail({ card }: { card: Pick<PrepCard,"source"|"id">
   const base = standalone ? `/admin/preparation/requests/${card.id}` : `/admin/booking-operations/${card.source}/${card.id}`;
   const detail = useQuery<PrepDetail>({
     queryKey: ["admin", "preparation-detail", card.source, card.id],
-    queryFn: async () => {const value=await adminFetch<PrepDetail>(standalone ? base : `${base}/preparation`);if(!Array.isArray(value?.items))throw Error("بيانات قائمة التجهيز غير صالحة؛ أعد تحميلها");return value},
+    queryFn: async () => {const value=await adminFetch<PrepDetail>(standalone ? `${base}?images=1` : `${base}/preparation?images=1`);if(!Array.isArray(value?.items))throw Error("بيانات قائمة التجهيز غير صالحة؛ أعد تحميلها");return value},
     staleTime: 10_000,
   });
   const staff = useQuery<{ eligibleStaff: Array<{ id: number; name: string; photoUrl?: string | null; department?: string | null; jobTitle?: string | null }> }>({
@@ -124,6 +137,7 @@ export function PreparationDetail({ card }: { card: Pick<PrepCard,"source"|"id">
     onError: () => toast.error("تعذّر حذف العنصر"),
   });
   const [showAdd, setShowAdd] = useState(false);
+  const [preview, setPreview] = useState<{ src: string; name: string } | null>(null);
 
   if (detail.isLoading) return <div className="p-3"><Skeleton className="h-24 w-full" /></div>;
   if (detail.isError) return <Alert variant="destructive"><AlertTitle>تعذّر تحميل عناصر التجهيز</AlertTitle><AlertDescription>{apiErrorMessage(detail.error)}<Button variant="outline" onClick={()=>void detail.refetch()}>إعادة المحاولة</Button></AlertDescription></Alert>;
@@ -167,7 +181,7 @@ export function PreparationDetail({ card }: { card: Pick<PrepCard,"source"|"id">
                 {deptItems.map((item) => (
                   <tr key={item.key} className="border-t border-border/20">
                     <td className="p-2">{item.infoOnly || standalone ? null : <input type="checkbox" checked={selected.includes(item.key)} onChange={() => toggle(item.key)} aria-label={`تحديد ${item.name}`} />}</td>
-                    <td className="p-2"><div className="flex items-center gap-1.5"><span className="font-medium text-foreground">{item.name}</span>{item.manual ? <span className="shrink-0 rounded-full bg-primary/10 px-1.5 py-0 text-[9px] font-bold text-primary">{item.infoOnly ? "للعلم" : "يدوي"}</span> : null}</div>{item.sku ? <div className="font-mono text-[10px] text-muted-foreground" dir="ltr">{item.sku}</div> : null}{item.note ? <div className="mt-0.5 text-[10px] text-muted-foreground">{item.note}</div> : null}</td>
+                    <td className="p-2"><div className="flex min-w-[12rem] items-center gap-2.5"><PrepItemThumb item={item} onOpen={setPreview} /><div className="min-w-0"><div className="flex items-center gap-1.5"><span className="font-medium text-foreground">{item.name}</span>{item.manual ? <span className="shrink-0 rounded-full bg-primary/10 px-1.5 py-0 text-[9px] font-bold text-primary">{item.infoOnly ? "للعلم" : "يدوي"}</span> : null}</div>{item.sku ? <div className="font-mono text-[10px] text-muted-foreground" dir="ltr">{item.sku}</div> : null}{item.note ? <div className="mt-0.5 text-[10px] text-muted-foreground">{item.note}</div> : null}</div></div></td>
                     <td className="p-2 tabular-nums">{item.required}</td>
                     <td className="p-2 tabular-nums">{item.manual && !item.availabilityKnown ? <span className="text-muted-foreground">—</span> : <>{item.available}<span className="text-muted-foreground"> / {item.totalStock}</span>{item.manual ? <small className="block text-muted-foreground">للعلم فقط</small> : null}</>}</td>
                     <td className="p-2">
@@ -198,6 +212,12 @@ export function PreparationDetail({ card }: { card: Pick<PrepCard,"source"|"id">
           </div>
         </div>
       )})}
+      <Dialog open={Boolean(preview)} onOpenChange={(open) => { if (!open) setPreview(null); }}>
+        <DialogContent className="w-[min(calc(100%-2rem),36rem)] gap-3">
+          <DialogHeader><DialogTitle>{preview?.name}</DialogTitle><DialogDescription className="sr-only">صورة المنتج بالحجم الكامل</DialogDescription></DialogHeader>
+          {preview ? <img src={preview.src} alt={preview.name} className="block max-h-[min(70dvh,36rem)] w-full rounded-lg border border-border bg-muted/40 object-contain" /> : null}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

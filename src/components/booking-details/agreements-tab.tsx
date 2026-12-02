@@ -52,10 +52,34 @@ function useRenderer(booking: BookingRef) {
   };
 }
 
-function openBytes(bytes: Uint8Array) {
-  const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: "application/pdf" }));
-  window.open(url, "_blank", "noopener");
-  window.setTimeout(() => URL.revokeObjectURL(url), 120_000);
+type ReadyFile = { bytes: Uint8Array; fileName: string };
+
+/**
+ * A finished preview. Drawing takes seconds, and browsers block a tab opened
+ * that late as a pop-up, so the file is offered here instead: opening it is a
+ * direct link tap, which is never blocked; downloading works on every phone.
+ */
+function PdfReadyDialog({ file, onClose }: { file: ReadyFile | null; onClose: () => void }) {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!file) { setUrl(null); return; }
+    const next = URL.createObjectURL(new Blob([file.bytes as BlobPart], { type: "application/pdf" }));
+    setUrl(next);
+    // A tab opened from the link may still be reading the file when this closes.
+    return () => { window.setTimeout(() => URL.revokeObjectURL(next), 60_000); };
+  }, [file]);
+  return <Dialog open={Boolean(file)} onOpenChange={(open) => { if (!open) onClose(); }}>
+    <DialogContent>
+      <DialogHeader>
+        <DialogTitle>المعاينة جاهزة</DialogTitle>
+        <DialogDescription>{file ? <><bdi dir="ltr">{file.fileName} · {Math.max(1, Math.round(file.bytes.length / 1024))} KB</bdi>. </> : null}المعاينة لا تُحفظ في أرشيف الحجز.</DialogDescription>
+      </DialogHeader>
+      <DialogFooter>
+        <Button asChild disabled={!url}><a href={url ?? undefined} target="_blank" rel="noopener"><Eye className="h-4 w-4" />فتح المعاينة</a></Button>
+        <Button type="button" variant="outline" onClick={() => { if (file) downloadBytes(file.bytes, file.fileName); }}><Download className="h-4 w-4" />تنزيل الملف</Button>
+      </DialogFooter>
+    </DialogContent>
+  </Dialog>;
 }
 
 export function AgreementsTab({ base, booking }: { base: string; booking: BookingRef }) {
@@ -72,6 +96,7 @@ export function AgreementsTab({ base, booking }: { base: string; booking: Bookin
   const [approve, setApprove] = useState<Agreement | null>(null);
   const [share, setShare] = useState<Agreement | null>(null);
   const [compare, setCompare] = useState<[Agreement, Agreement] | null>(null);
+  const [ready, setReady] = useState<ReadyFile | null>(null);
   useEffect(() => { if (query.data && !terms) setTerms(query.data.defaultTerms.join("\n")); }, [query.data, terms]);
   const data = query.data;
   const refresh = () => queryClient.invalidateQueries({ queryKey: detailsKey(base, "agreements") });
@@ -94,7 +119,7 @@ export function AgreementsTab({ base, booking }: { base: string; booking: Bookin
     try {
       const snapshot = await adminFetch<AgreementSnapshot>(`${base}/agreements/preview?docType=${docType}&terms=${encodeURIComponent(terms)}&installation=${encodeURIComponent(installation)}`);
       const rendered = await render(snapshot, 0, "draft", options);
-      openBytes(rendered.bytes);
+      setReady({ bytes: rendered.bytes, fileName: rendered.fileName.replace(/\.pdf$/i, "-PREVIEW.pdf") });
     } catch (error) {
       if (error instanceof BlankRasterError) {
         const snapshot = await adminFetch<AgreementSnapshot>(`${base}/agreements/preview?docType=${docType}`).catch(() => null);
@@ -225,6 +250,7 @@ export function AgreementsTab({ base, booking }: { base: string; booking: Bookin
       <ApproveDialog agreement={approve} onClose={() => setApprove(null)} base={base} booking={booking} folder={folder} render={render} onDone={() => void refresh()} />
       <ShareDialog agreement={share} onClose={() => setShare(null)} booking={booking} fileFor={fileFor} />
       <CompareDialog pair={compare} onClose={() => setCompare(null)} base={base} />
+      <PdfReadyDialog file={ready} onClose={() => setReady(null)} />
     </div>
   );
 }

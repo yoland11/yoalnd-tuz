@@ -5807,6 +5807,24 @@ function safeImageUploadFolder(value: unknown): string | null {
     : null;
 }
 
+/**
+ * Folders that may hold documents and videos as well as images: task
+ * attachments, album files and a booking's own files (agreement PDFs,
+ * execution media). Everything else stays image-only.
+ */
+function isTaskFileFolder(folder: string): boolean {
+  return (
+    folder === "uploads/tasks" ||
+    folder === "uploads/albums" ||
+    /^uploads\/bookings\/(kosha|service)-\d+(\/[a-z0-9_-]+){0,3}$/i.test(folder)
+  );
+}
+
+/** Upload paths are `<folder>/<2 hex>/<file>`, so the folder is everything before the last two segments. */
+function isTaskFilePath(path: string): boolean {
+  return isTaskFileFolder(path.split("/").slice(0, -2).join("/"));
+}
+
 function imageUploadPath(
   folder: string,
   checksum: string,
@@ -5944,7 +5962,7 @@ async function verifyStoredImage(
   if (!response.ok) return false;
   const bytes = Buffer.from(await response.arrayBuffer());
   const digest = createHash("sha256").update(bytes).digest("hex");
-  const detectedMime = session.path.startsWith("uploads/tasks/")
+  const detectedMime = isTaskFilePath(session.path)
     ? taskFileMimeFromBytes(bytes, session.mime)
     : imageMimeFromBytes(bytes);
   const mimeMatches =
@@ -5971,7 +5989,7 @@ async function handleImageUploads(req: NextRequest, parts: string[]) {
     const mime = String(data?.mime ?? "").toLowerCase();
     const checksum = String(data?.checksum ?? "").toLowerCase();
     const folder = safeImageUploadFolder(data?.folder);
-    const taskFile = folder === "uploads/tasks";
+    const taskFile = Boolean(folder) && isTaskFileFolder(folder!);
     const supportedMime = taskFile
       ? SUPPORTED_TASK_FILE_MIME_TYPES.has(mime)
       : SUPPORTED_IMAGE_MIME_TYPES.has(mime);
@@ -6108,7 +6126,7 @@ async function handleImageUploads(req: NextRequest, parts: string[]) {
   )
     return error("جزء الصورة خارج الحدود المسموح بها", 422);
   const detectedMime = offset === 0
-    ? session.path.startsWith("uploads/tasks/")
+    ? isTaskFilePath(session.path)
       ? taskFileMimeFromBytes(chunk, session.mime)
       : imageMimeFromBytes(chunk)
     : null;
@@ -32866,6 +32884,18 @@ async function bookingServiceProductPhotos(fields: Record<string, unknown>, item
   });
 }
 
+/**
+ * Preparation lists ask with ?images=1: each product or asset line gets its
+ * product's first picture. Callers check the option inline first (route
+ * sandbox tests run the handler without this helper in scope).
+ */
+async function withPreparationImages<T extends { items: Array<{ productId?: number | null }> }>(summary: T): Promise<T> {
+  if (!summary.items.length) return summary;
+  const photos = await bookingServiceProductPhotos({}, summary.items);
+  const byProduct = new Map(photos.map((photo) => [photo.productId, photo.imageUrl]));
+  return { ...summary, items: summary.items.map((item) => ({ ...item, imageUrl: item.productId ? byProduct.get(Number(item.productId)) ?? null : null })) };
+}
+
 async function saveBookingOperations(
   reference: BookingOperationsReference,
   operations: Record<string, any>,
@@ -35184,7 +35214,8 @@ async function handleBookingOperations(
       if (!can("preparation_view", "booking_operations_view", "booking_finance_view"))
         return error("ليس لديك صلاحية عرض التجهيز", 403);
       const summary = await getBookingPreparationSummary(reference.source as PreparationSource, reference.id);
-      return json(summary ?? { source: reference.source, id: reference.id, items: [], rollup: { total: 0, ready: 0, preparing: 0, shortage: 0, needsPurchase: 0, completed: 0, progress: 0 } });
+      const preparation = summary ?? { source: reference.source, id: reference.id, items: [], rollup: { total: 0, ready: 0, preparing: 0, shortage: 0, needsPurchase: 0, completed: 0, progress: 0 } };
+      return json(req.nextUrl?.searchParams.get("images") === "1" && preparation.items.length ? await withPreparationImages(preparation) : preparation);
     }
     // Update one preparation item (status / assignee / priority / deadline / note).
     if (method === "PATCH") {
@@ -36793,7 +36824,8 @@ async function handlePreparation(
     }
     if (req.method === "GET" && id) {
       const detail = await getStandalonePreparationDetail(id);
-      return detail ? json(detail) : error("طلب التجهيز غير موجود", 404);
+      if (!detail) return error("طلب التجهيز غير موجود", 404);
+      return json(req.nextUrl?.searchParams.get("images") === "1" ? await withPreparationImages(detail) : detail);
     }
     return error("مسار طلب التجهيز غير صحيح", 400);
   }
