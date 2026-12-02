@@ -105,6 +105,10 @@ assert.deepEqual(withPhotos[0],{...originalItems[0],imageUrl:"/api/media/product
 assert.deepEqual(photoCalls,[{fields:{},items:[originalItems[0]]}]);
 const unchanged=await projectionModule.exports.project({nextUrl:new URL("https://fixture.test/")},{id:151},async()=>originalItems,async()=>{throw Error("must not read photos for existing callers")});
 assert.equal(unchanged,originalItems);
+const tableCalls:unknown[]=[];
+const withImages=await projectionModule.exports.project({nextUrl:new URL("https://fixture.test/?images=1")},{id:151},async()=>originalItems,async(fields:unknown,items:unknown)=>{tableCalls.push({fields,items});return[{productId:8,imageUrl:"/api/media/product/8/0"},{productId:9,imageUrl:"/api/media/product/9/0"}]});
+assert.deepEqual(tableCalls,[{fields:{},items:originalItems}],"the products table pictures every line, released ones included");
+assert.equal(withImages[0].imageUrl,"/api/media/product/8/0");assert.equal(withImages[1].imageUrl,"/api/media/product/9/0");
 await assert.rejects(projectionModule.exports.project({nextUrl:new URL("https://fixture.test/?photos=1")},{id:151},async()=>originalItems,async()=>{throw Error("catalogue unavailable")}),/catalogue unavailable/);
 const summaryStart=api.indexOf('if (req.nextUrl.searchParams.get("summary") === "1")',api.indexOf('if (resource === "finance"'));
 assert.match(api.slice(summaryStart-180,summaryStart),/can\("booking_finance_view"\)/);

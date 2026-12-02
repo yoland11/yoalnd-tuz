@@ -157,13 +157,27 @@
 .ajn-op-picker-results button { display: flex; min-width: 13rem; align-items: center; gap: .55rem; padding: .55rem .65rem; border: 1px solid var(--op-border); border-radius: .6rem; background: var(--op-elevated); text-align: right; }
 .ajn-op-picker-results button:hover { border-color: var(--op-rose); }
 .ajn-op-picker-results button:disabled { opacity: .5; }
-.ajn-op-picker-results button > span:first-child { min-width: 0; flex: 1; }
+.ajn-op-picker-results button > span:first-child:not(.ajn-op-thumb),
+.ajn-op-picker-results button > .ajn-op-thumb + span { min-width: 0; flex: 1; }
 .ajn-op-picker-results b,
 .ajn-op-picker-results small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .ajn-op-picker-results b { font-size: .66rem; }
 .ajn-op-picker-results small { margin-top: .12rem; color: var(--op-muted); font-size: .55rem; }
 .ajn-op-picker-results strong { font-size: .72rem; }
 .ajn-op-picker-results > button > svg { color: var(--op-rose); }
+
+/* Product pictures in the picker and the products table */
+.ajn-op-thumb { display: grid; width: 2.6rem; height: 2.6rem; flex: none; place-items: center; overflow: hidden; padding: 0; border: 1px solid var(--op-border); border-radius: .5rem; background: var(--op-surface); color: var(--op-muted); }
+.ajn-op-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.ajn-op-thumb.is-empty { background: var(--op-elevated); }
+.ajn-op-thumb.is-empty svg { width: .95rem; height: .95rem; opacity: .65; }
+.ajn-op-thumb.is-button { cursor: zoom-in; transition: transform 160ms cubic-bezier(.23, 1, .32, 1), border-color 160ms ease; }
+.ajn-op-thumb.is-button:active { transform: scale(.96); }
+.ajn-op-thumb.is-button:focus-visible { outline: 2px solid var(--op-rose); outline-offset: 2px; }
+@media (hover: hover) and (pointer: fine) { .ajn-op-thumb.is-button:hover { border-color: var(--op-rose); } }
+.ajn-op-product-cell { display: flex; min-width: 13rem; align-items: center; gap: .6rem; }
+.ajn-op-product-cell > span { min-width: 0; }
+.ajn-op-products-table .ajn-op-thumb { width: 2.9rem; height: 2.9rem; }
 .ajn-op-table-wrap { width: 100%; overflow-x: auto; }
 .ajn-op-table { width: 100%; min-width: 58rem; border-collapse: collapse; }
 .ajn-op-table th,

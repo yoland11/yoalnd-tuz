@@ -34250,10 +34250,6 @@ async function bookingCatalogData(
     db,
     products.map((row) => row.id),
   );
-  const safeMedia = (value: unknown) => {
-    const url = String(value ?? "").trim();
-    return /^(https?:\/\/|\/)/i.test(url) ? url : null;
-  };
   const data = await Promise.all(
     products.map(async (product: any) => {
       const quantityProfile = catalogQuantity.get(product.id);
@@ -34285,7 +34281,9 @@ async function bookingCatalogData(
         unitOfMeasure: quantityProfile?.unit ?? null,
         // Date-aware for this booking's day; replaces the plain stock figure.
         ...(quantity ? { available: quantity.available, reserved: quantity.committed } : {}),
-        imageUrl: safeMedia(Array.isArray(product.images) ? product.images[0] : null),
+        // Same media route the store uses: stored values may be data URLs or
+        // private-bucket paths that a browser cannot load directly.
+        imageUrl: publicMediaList("product", product, product.images)[0] ?? null,
         colors,
         ...(options.withCosts ? { costPrice: Number(product.costPrice ?? 0) } : {}),
       };
@@ -34685,8 +34683,12 @@ async function handleBookingOperations(
     if (method === "GET") {
       const items = await bookingOperationProducts(reference);
       let visibleItems = items;
-      if (req.nextUrl.searchParams.get("photos") === "1") {
-        const photos = await bookingServiceProductPhotos({}, items.filter((item: any) => item.status !== "released"));
+      const sharePhotos = req.nextUrl.searchParams.get("photos") === "1";
+      if (sharePhotos || req.nextUrl.searchParams.get("images") === "1") {
+        // photos=1 (share dialog) offers only products still held for the booking;
+        // images=1 (products table) pictures every line, released ones included.
+        const pictured = sharePhotos ? items.filter((item: any) => item.status !== "released") : items;
+        const photos = await bookingServiceProductPhotos({}, pictured);
         const byProduct = new Map(photos.map(photo => [photo.productId, photo.imageUrl]));
         visibleItems = items.map((item: any) => ({ ...item, imageUrl: byProduct.get(item.productId) ?? null }));
       }

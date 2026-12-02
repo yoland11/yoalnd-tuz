@@ -91,6 +91,12 @@ const safeUrl = (value: unknown) => {
   const url = String(value ?? "").trim();
   return /^(https?:\/\/|\/)/i.test(url) && url.length <= 2000 ? url : null;
 };
+/** A product's first image through the public media route (stored values can be data URLs or private-bucket paths). */
+const productImageRoute = (productId: unknown, stored: unknown, updatedAt: unknown) => {
+  if (typeof stored !== "string" || !stored.trim()) return null;
+  const version = updatedAt instanceof Date ? String(updatedAt.getTime()) : String(updatedAt ?? "").replace(/[^0-9a-z]/gi, "").slice(0, 24);
+  return `/api/media/product/${Number(productId)}/0${version ? `?v=${encodeURIComponent(version)}` : ""}`;
+};
 const urlList = (value: unknown, max = 30) => (Array.isArray(value) ? value.map(safeUrl).filter((url): url is string => Boolean(url)).slice(0, max) : []);
 const isUndefinedTable = (error: unknown) => {
   const value = error as { code?: unknown; cause?: { code?: unknown } } | null;
@@ -205,12 +211,12 @@ function parseComponent(raw: Row, partial = false) {
 /** Catalog pieces take their name, code, image and category from the product itself. */
 async function productSnapshot(executor: Executor, productId: number) {
   const product = first(await executor.execute(sql`
-    SELECT id, COALESCE(NULLIF(name_ar, ''), name) AS name, barcode, category, images, colors, price, cost_price FROM products WHERE id = ${productId}
+    SELECT id, COALESCE(NULLIF(name_ar, ''), name) AS name, barcode, category, images, colors, price, cost_price, updated_at FROM products WHERE id = ${productId}
   `));
   if (!product) throw new BookingDetailsError("القطعة غير موجودة في المخزون", 404, "NOT_FOUND", { productId: "غير موجودة" });
   const images = Array.isArray(product.images) ? product.images : [];
   const colors = Array.isArray(product.colors) ? product.colors.map((color: any) => (typeof color === "string" ? color : color?.name)).filter(Boolean) : [];
-  return { name: String(product.name), code: product.barcode ?? null, imageUrl: safeUrl(images[0]), category: product.category ?? null, color: colors[0] ?? null, unitPrice: amount(cents(product.price)), unitCost: amount(cents(product.cost_price)) };
+  return { name: String(product.name), code: product.barcode ?? null, imageUrl: productImageRoute(product.id, images[0], product.updated_at), category: product.category ?? null, color: colors[0] ?? null, unitPrice: amount(cents(product.price)), unitCost: amount(cents(product.cost_price)) };
 }
 
 async function insertComponent(tx: Tx, reference: BookingDetailsReference, user: BookingDetailsUser, input: ComponentInput & { templateId?: number | null; requestKey?: string | null }, sortOrder: number) {
