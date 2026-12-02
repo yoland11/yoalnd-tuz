@@ -32885,11 +32885,12 @@ async function bookingServiceProductPhotos(fields: Record<string, unknown>, item
 }
 
 /**
- * Preparation lists ask with ?images=1: each product or asset line gets its
- * product's first picture. Callers check the option inline first (route
+ * Preparation lists and the booking assets list (for the printed preparation
+ * sheet) ask with ?images=1: each product or asset line gets its product's
+ * first picture. Callers check the option inline first (route
  * sandbox tests run the handler without this helper in scope).
  */
-async function withPreparationImages<T extends { items: Array<{ productId?: number | null }> }>(summary: T): Promise<T> {
+async function withProductImages<T extends { items: Array<{ productId?: number | null }> }>(summary: T): Promise<T> {
   if (!summary.items.length) return summary;
   const photos = await bookingServiceProductPhotos({}, summary.items);
   const byProduct = new Map(photos.map((photo) => [photo.productId, photo.imageUrl]));
@@ -35179,8 +35180,10 @@ async function handleBookingOperations(
   }
 
   if (resource === "assets") {
-    if (method === "GET")
-      return json({ assets: await bookingOperationAssets(reference) });
+    if (method === "GET") {
+      const assets = await bookingOperationAssets(reference);
+      return json({ assets: req.nextUrl?.searchParams.get("images") === "1" && assets.length ? (await withProductImages({ items: assets as Array<{ productId?: number | null }> })).items : assets });
+    }
     if (method === "POST") {
       const parsed = BookingAssetActionSchema.safeParse(await body(req));
       if (!parsed.success)
@@ -35215,7 +35218,7 @@ async function handleBookingOperations(
         return error("ليس لديك صلاحية عرض التجهيز", 403);
       const summary = await getBookingPreparationSummary(reference.source as PreparationSource, reference.id);
       const preparation = summary ?? { source: reference.source, id: reference.id, items: [], rollup: { total: 0, ready: 0, preparing: 0, shortage: 0, needsPurchase: 0, completed: 0, progress: 0 } };
-      return json(req.nextUrl?.searchParams.get("images") === "1" && preparation.items.length ? await withPreparationImages(preparation) : preparation);
+      return json(req.nextUrl?.searchParams.get("images") === "1" && preparation.items.length ? await withProductImages(preparation) : preparation);
     }
     // Update one preparation item (status / assignee / priority / deadline / note).
     if (method === "PATCH") {
@@ -36825,7 +36828,7 @@ async function handlePreparation(
     if (req.method === "GET" && id) {
       const detail = await getStandalonePreparationDetail(id);
       if (!detail) return error("طلب التجهيز غير موجود", 404);
-      return json(req.nextUrl?.searchParams.get("images") === "1" ? await withPreparationImages(detail) : detail);
+      return json(req.nextUrl?.searchParams.get("images") === "1" ? await withProductImages(detail) : detail);
     }
     return error("مسار طلب التجهيز غير صحيح", 400);
   }

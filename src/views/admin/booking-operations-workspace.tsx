@@ -96,6 +96,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
@@ -665,6 +666,7 @@ export function BookingOperationsWorkspace({ booking, onEdit, onAddServices }: {
               <DropdownMenuItem onSelect={() => setTransportReceipt({source:booking.source,id:booking.id})}><Truck /> طباعة وصل نقل 80mm</DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuLabel className="ajn-op-menu-label">قائمة التجهيز</DropdownMenuLabel>
+              <DropdownMenuCheckboxItem checked={preparation.withImages} onCheckedChange={(checked) => preparation.setWithImages(checked === true)} onSelect={(event) => event.preventDefault()}>إظهار صور المنتجات</DropdownMenuCheckboxItem>
               <DropdownMenuItem onSelect={() => void preparation.printFor(null)}><ClipboardCheck /> كل الأقسام</DropdownMenuItem>
               {preparation.departments.map((department) => <DropdownMenuItem key={department.key} onSelect={() => void preparation.printFor(department)}><ClipboardCheck /> {department.label}</DropdownMenuItem>)}
             </DropdownMenuContent>
@@ -982,9 +984,21 @@ function buildPreparationListHtml(
   products: any[],
   assets: any[],
   department: { key: string; label: string } | null = null,
+  options: { images?: boolean; origin?: string } = {},
 ): string {
   const esc = (value: unknown) =>
     String(value ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c] ?? c));
+  const images = Boolean(options.images);
+  // The sheet is written into a blank print window, so picture links are made absolute.
+  const picture = (url: unknown) => {
+    const value = String(url ?? "").trim();
+    if (!value) return `<td class="pic"><span class="nopic">—</span></td>`;
+    let href = value;
+    try { href = new URL(value, options.origin || "http://localhost").href; } catch { /* keep as stored */ }
+    return /^https?:\/\//i.test(href) ? `<td class="pic"><img src="${esc(href)}" alt=""></td>` : `<td class="pic"><span class="nopic">—</span></td>`;
+  };
+  const picHead = images ? `<th class="pic">الصورة</th>` : "";
+  const cols = images ? 7 : 6;
   const iqd = (value: unknown) => {
     const n = Number(value);
     return Number.isFinite(n) && n > 0 ? `${Math.round(n).toLocaleString("en-US")} د.ع` : "—";
@@ -1002,13 +1016,13 @@ function buildPreparationListHtml(
     .filter((item) => item?.status !== "released")
     .map((item) => {
       const variant = item.variantLabel || item.color || "";
-      return `<tr><td class="chk">☐</td><td>${esc(item.productName)}${variant ? ` <small>(${esc(variant)})</small>` : ""}</td><td class="num">${esc(item.quantity)}</td><td class="num">${item.status === "consumed" ? esc(item.quantity) : ""}</td><td>${esc(item.barcode ?? "")}</td><td></td></tr>`;
+      return `<tr><td class="chk">☐</td>${images ? picture(item.imageUrl) : ""}<td>${esc(item.productName)}${variant ? ` <small>(${esc(variant)})</small>` : ""}</td><td class="num">${esc(item.quantity)}</td><td class="num">${item.status === "consumed" ? esc(item.quantity) : ""}</td><td>${esc(item.barcode ?? "")}</td><td></td></tr>`;
     })
     .join("");
   const assetRows = assets
     .map(
       (item) =>
-        `<tr><td class="chk">☐</td><td>${esc(item.name)}${item.serialNumber ? ` <small>(${esc(item.serialNumber)})</small>` : ""}</td><td class="num">${esc(item.quantity ?? 1)}</td><td>${esc(item.assetCode ?? "")}</td><td class="num">${item.qrToken ? "QR" : "—"}</td><td></td></tr>`,
+        `<tr><td class="chk">☐</td>${images ? picture(item.imageUrl) : ""}<td>${esc(item.name)}${item.serialNumber ? ` <small>(${esc(item.serialNumber)})</small>` : ""}</td><td class="num">${esc(item.quantity ?? 1)}</td><td>${esc(item.assetCode ?? "")}</td><td class="num">${item.qrToken ? "QR" : "—"}</td><td></td></tr>`,
     )
     .join("");
   const empty = (cols: number, label: string) => `<tr><td colspan="${cols}" class="empty">${label}</td></tr>`;
@@ -1030,8 +1044,13 @@ function buildPreparationListHtml(
     .sign { display: flex; justify-content: space-between; gap: 30px; margin-top: 34px; }
     .sign div { border-top: 1px dashed #000; padding-top: 6px; width: 30%; text-align: center; }
     .dept-badge { display: inline-block; margin-top: 6px; border: 1.5px solid #000; border-radius: 6px; padding: 3px 12px; font-weight: 800; font-size: 13px; }
+    .pic { width: 64px; padding: 3px; text-align: center; vertical-align: middle; }
+    .pic img { display: block; width: 56px; height: 56px; margin: 0 auto; object-fit: contain; }
+    .nopic { color: #777; }
+    tr { break-inside: avoid; page-break-inside: avoid; }
+    .with-pics tbody td { vertical-align: middle; }
     @media print { body { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
-  </style></head><body>
+  </style></head><body${images ? ' class="with-pics"' : ""}>
     <div class="head">
       <div><h1>AJN — قائمة التجهيز</h1><div class="meta">مجموعة علي جان نهاد · لتنظيم المناسبات</div><div class="dept-badge">${department ? esc(department.label) : "كل الأقسام"}</div></div>
       <div class="meta">
@@ -1044,9 +1063,9 @@ function buildPreparationListHtml(
     </div>
     ${summarySection}
     <h2>المنتجات والمواد</h2>
-    <table><thead><tr><th class="chk">✓</th><th>المادة / المنتج</th><th class="num">المطلوب</th><th class="num">المُجهّز</th><th>الباركود</th><th>ملاحظة</th></tr></thead><tbody>${productRows || empty(6, "لا توجد منتجات أو مواد مرتبطة بالحجز")}</tbody></table>
+    <table><thead><tr><th class="chk">✓</th>${picHead}<th>المادة / المنتج</th><th class="num">المطلوب</th><th class="num">المُجهّز</th><th>الباركود</th><th>ملاحظة</th></tr></thead><tbody>${productRows || empty(cols, "لا توجد منتجات أو مواد مرتبطة بالحجز")}</tbody></table>
     <h2>الأصول والمعدات</h2>
-    <table><thead><tr><th class="chk">✓</th><th>الأصل</th><th class="num">الكمية</th><th>الرقم</th><th class="num">QR</th><th>ملاحظة</th></tr></thead><tbody>${assetRows || empty(6, "لا توجد أصول أو معدات مرتبطة بالحجز")}</tbody></table>
+    <table><thead><tr><th class="chk">✓</th>${picHead}<th>الأصل</th><th class="num">الكمية</th><th>الرقم</th><th class="num">QR</th><th>ملاحظة</th></tr></thead><tbody>${assetRows || empty(cols, "لا توجد أصول أو معدات مرتبطة بالحجز")}</tbody></table>
     <div class="sign"><div>جهّز بواسطة</div><div>التوقيع</div><div>التاريخ</div></div>
     <script>window.onload=function(){setTimeout(function(){window.print();},200);};</script>
   </body></html>`;
@@ -1064,6 +1083,14 @@ function usePreparationListPrint(base: string, booking: BookingOperationsBooking
         .map((service) => [service.type, { key: service.type, label: prepDepartmentLabel(service.type) }]),
     ).values(),
   );
+  // Product pictures on the printed sheet are optional; the choice is remembered on this device.
+  const [withImages, setWithImagesState] = useState(() => {
+    try { return window.localStorage.getItem("ajn.preparationPrint.images") === "1"; } catch { return false; }
+  });
+  const setWithImages = (value: boolean) => {
+    setWithImagesState(value);
+    try { window.localStorage.setItem("ajn.preparationPrint.images", value ? "1" : "0"); } catch { /* remembered for this visit only */ }
+  };
   const printFor = async (department: { key: string; label: string } | null) => {
     // Open the print window synchronously (inside the click gesture) so pop-up
     // blockers don't stop it, then fill it once the data loads.
@@ -1073,18 +1100,21 @@ function usePreparationListPrint(base: string, booking: BookingOperationsBooking
       return;
     }
     popup.document.write(
-      `<!doctype html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><title>قائمة التجهيز</title></head><body style="font-family:Cairo,Tahoma,Arial,sans-serif;direction:rtl;padding:24px;color:#111">جارٍ تحضير قائمة التجهيز…</body></html>`,
+      `<!doctype html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><title>قائمة التجهيز</title></head><body style="font-family:Cairo,Tahoma,Arial,sans-serif;direction:rtl;padding:24px;color:#111">${withImages ? "جارٍ تحضير قائمة التجهيز مع صور المنتجات…" : "جارٍ تحضير قائمة التجهيز…"}</body></html>`,
     );
     setLoading(true);
     try {
+      // A failed read stops the print with an error; it never prints an empty sheet.
+      const query = withImages ? "?images=1" : "";
       const [productsRes, assetsRes] = await Promise.all([
-        adminFetch<any>(`${base}/products`).catch(() => null),
-        adminFetch<any>(`${base}/assets`).catch(() => null),
+        adminFetch<any>(`${base}/products${query}`),
+        adminFetch<any>(`${base}/assets${query}`),
       ]);
-      const products: any[] = productsRes?.items ?? [];
-      const assets: any[] = assetsRes?.assets ?? [];
+      if (!Array.isArray(productsRes?.items) || !Array.isArray(assetsRes?.assets)) throw new Error("بيانات قائمة التجهيز غير صالحة؛ أعد المحاولة");
+      const products: any[] = productsRes.items;
+      const assets: any[] = assetsRes.assets;
       popup.document.open();
-      popup.document.write(buildPreparationListHtml(booking, products, assets, department));
+      popup.document.write(buildPreparationListHtml(booking, products, assets, department, { images: withImages, origin: window.location.origin }));
       popup.document.close();
     } catch (error: any) {
       popup.close();
@@ -1093,7 +1123,7 @@ function usePreparationListPrint(base: string, booking: BookingOperationsBooking
       setLoading(false);
     }
   };
-  return { departments, printFor, loading };
+  return { departments, printFor, loading, withImages, setWithImages };
 }
 
 function BookingDiscountControl({ base, currentDiscount, onChanged }: { base: string; currentDiscount: number; onChanged: () => void }) {
