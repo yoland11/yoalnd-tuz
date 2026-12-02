@@ -100,7 +100,7 @@ export function FinanceDashboardPage({ me }: { me: AdminMe }) {
     onError: (e: any) => toast({ title: "تعذّر الإقفال", description: e?.message, variant: "destructive" }),
   });
   const reopenDay = useMutation({
-    mutationFn: () => adminFetch("/admin/daily-cash/reopen", { method: "POST", body: JSON.stringify({ reportDate: data?.reportDate }) }),
+    mutationFn: (reason: string) => adminFetch("/admin/daily-cash/reopen", { method: "POST", body: JSON.stringify({ reportDate: data?.reportDate, reason }) }),
     onSuccess: () => { invalidate(); toast({ title: "تمت إعادة فتح اليوم" }); },
     onError: (e: any) => toast({ title: "تعذّرت إعادة الفتح", description: e?.message, variant: "destructive" }),
   });
@@ -137,7 +137,15 @@ export function FinanceDashboardPage({ me }: { me: AdminMe }) {
           {data.reportStatus === "closed" ? (
             <>
               <span className="inline-flex items-center gap-1.5 rounded-lg bg-muted px-3 py-2 text-xs text-muted-foreground"><Lock className="w-3.5 h-3.5" /> اليوم مقفل</span>
-              {isManager && <Button variant="outline" size="sm" className="gap-1.5" disabled={reopenDay.isPending} onClick={() => reopenDay.mutate()}><Unlock className="w-4 h-4" /> إعادة فتح</Button>}
+              {isManager && <Button variant="outline" size="sm" className="gap-1.5" disabled={reopenDay.isPending} onClick={() => {
+                const reason = window.prompt("اكتب سبب إعادة فتح اليوم")?.trim();
+                if (reason === undefined) return;
+                if (reason.length < 3 || reason.length > 500) {
+                  toast({ title: "أدخل سبباً بين ٣ و٥٠٠ حرف", variant: "destructive" });
+                  return;
+                }
+                reopenDay.mutate(reason);
+              }}><Unlock className="w-4 h-4" /> إعادة فتح</Button>}
             </>
           ) : (
             <Button size="sm" className="gap-1.5" disabled={closeDay.isPending} onClick={() => { if (confirm("إقفال اليوم؟ لن يمكن تعديله بعدها إلا بصلاحية مدير.")) closeDay.mutate(); }}>

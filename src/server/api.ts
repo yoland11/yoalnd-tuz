@@ -467,6 +467,7 @@ import {
   upsertDailyCashReportSchema,
   closeDailyCashDay,
   reopenDailyCashDay,
+  reopenDailyCashReasonSchema,
   approveDailyCashReconciliation,
   getFinanceDashboard,
   suggestOpeningBalance,
@@ -53009,12 +53010,6 @@ async function handleAdmin(
         where: eq(customersTable.id, id),
       });
       if (!customer) return error("غير موجود", 404);
-      // Link any historical service bookings by phone before deriving totals.
-      try {
-        await ensureServiceOrderCustomerLinks();
-      } catch {
-        /* non-fatal: derive from whatever is already linked */
-      }
       const account = await getCustomerAccountSummary({
         id: customer.id,
         phone: customer.phone,
@@ -53031,11 +53026,6 @@ async function handleAdmin(
         where: eq(customersTable.id, id),
       });
       if (!customer) return error("غير موجود", 404);
-      try {
-        await ensureServiceOrderCustomerLinks();
-      } catch {
-        /* non-fatal */
-      }
       const statement = await getCustomerStatement({
         id: customer.id,
         phone: customer.phone,
@@ -57441,8 +57431,6 @@ async function handleSalesInvoices(
     await ensureProductBundleDeliveryFeeColumns();
     await ensureStockTrackingTables();
   }
-  const resultRows = (result: any) => result?.rows ?? result ?? [];
-
   if (
     (method === "GET" || method === "POST") &&
     parts[2] === "customer-link-repair"
@@ -57779,84 +57767,13 @@ async function handleSalesInvoices(
     return json({ ok: true, repaired });
   }
 
-  if (method === "GET" && parts[2] === "dashboard") {
-    const [summary, top] = await Promise.all([
-      db.execute(
-        sql`select count(*)::int as total, count(*) filter(where status='active' and is_active=1)::int as active, coalesce(sum(balance::numeric),0)::float as outstanding, coalesce((select sum(total::numeric) from purchase_invoices where date >= date_trunc('month',current_date) and status='active'),0)::float as monthly_purchases from suppliers`,
-      ),
-      db.execute(
-        sql`select s.id,s.name,s.supplier_code,coalesce(sum(p.total::numeric),0)::float as purchases,coalesce(sum(p.remaining_amount::numeric),0)::float as outstanding from suppliers s left join purchase_invoices p on p.supplier_id=s.id and p.status='active' group by s.id order by purchases desc limit 8`,
-      ),
-    ]);
-    return json({
-      ...(resultRows(summary)[0] ?? {}),
-      topSuppliers: resultRows(top),
-    });
-  }
-
-  if (method === "GET" && id && parts[3] === "profile") {
-    const supplier = await db.query.suppliersTable.findFirst({
-      where: eq(suppliersTable.id, id),
-    });
-    if (!supplier) return error("المورد غير موجود", 404);
-    const [invoices, products, transactions, accountSummary] = await Promise.all([
-      db.execute(
-        sql`select * from purchase_invoices where supplier_id=${id} order by date desc limit 30`,
-      ),
-      db.execute(
-        sql`select sp.*,p.name_ar,p.name from supplier_products sp left join products p on p.id=sp.product_id where sp.supplier_id=${id} order by sp.is_preferred desc,sp.updated_at desc`,
-      ),
-      db.execute(
-        sql`select id,transaction_no,transaction_date,amount,payment_method,approval_status,description,reference_no,requested_by_name,notes,executed_at
-            from financial_transactions
-           where source_type='purchase_invoice'
-             and source_id in (select id::text from purchase_invoices where supplier_id=${id})
-           order by transaction_date desc, id desc limit 100`,
-      ),
-      db.execute(
-        sql`select
-              count(*)::int as invoice_count,
-              coalesce(sum(total::numeric), 0)::float as total_purchases,
-              coalesce(sum(paid_amount::numeric), 0)::float as total_paid,
-              coalesce(sum(remaining_amount::numeric), 0)::float as total_remaining,
-              max((select ft.executed_at from financial_transactions ft where ft.source_type='purchase_invoice' and ft.source_id=pi.id::text and ft.approval_status='executed' order by ft.executed_at desc nulls last limit 1)) as last_payment_date
-            from purchase_invoices pi
-           where pi.supplier_id=${id} and pi.status='active'`,
-      ),
-    ]);
-    return json({
-      supplier,
-      invoices: resultRows(invoices),
-      products: resultRows(products),
-      payments: resultRows(transactions),
-      outstandingBalance: Number(supplier.balance ?? 0),
-      accountSummary: resultRows(accountSummary)[0] ?? {
-        invoice_count: 0,
-        total_purchases: 0,
-        total_paid: 0,
-        total_remaining: 0,
-        last_payment_date: null,
-      },
-    });
-  }
-
-  if (method === "POST" && id && parts[3] === "products") {
-    const b = await body(req);
-    const productId = Number(b?.productId);
-    if (!Number.isInteger(productId) || productId <= 0)
-      return error("المنتج مطلوب", 400);
-    await db.execute(
-      sql`insert into supplier_products(supplier_id,product_id,last_purchase_price,supplier_sku,supplier_barcode,is_default,is_preferred,updated_at) values(${id},${productId},${Math.max(0, Number(b?.lastPurchasePrice) || 0)},${nullableText(b?.supplierSku)},${nullableText(b?.supplierBarcode)},${b?.isDefault === true},${b?.isPreferred === true},now()) on conflict(supplier_id,product_id) do update set last_purchase_price=excluded.last_purchase_price,supplier_sku=excluded.supplier_sku,supplier_barcode=excluded.supplier_barcode,is_default=excluded.is_default,is_preferred=excluded.is_preferred,updated_at=now()`,
-    );
-    return json({ supplierId: id, productId });
-  }
-
-  if (method === "GET" && parts[2] === "search") {
-    const q = `%${String(req.nextUrl.searchParams.get("q") ?? "").trim()}%`;
-    const result = await db.execute(
-      sql`select * from suppliers where is_active=1 and status='active' and (name ilike ${q} or coalesce(phone,'') ilike ${q} or coalesce(supplier_code,'') ilike ${q} or coalesce(company,'') ilike ${q}) order by name limit 30`,
-    );
-    return json(resultRows(result));
+  // Retired supplier paths must not fall through to generic invoice handlers.
+  if (
+    (method === "GET" &&
+      (parts[2] === "dashboard" || parts[2] === "search" || (id && parts[3] === "profile"))) ||
+    (method === "POST" && id && parts[3] === "products")
+  ) {
+    return error("المسار غير موجود", 404);
   }
 
   if (method === "GET" && !id) {
@@ -60896,6 +60813,86 @@ async function handleSuppliers(
   const method = req.method;
   const id = parts[2] ? int(parts[2]) : null;
 
+  if (method === "GET" && parts[2] === "dashboard") {
+    const [summary, top] = await Promise.all([
+      db.execute(
+        sql`select count(*)::int as total, count(*) filter(where status='active' and is_active=1)::int as active, coalesce(sum(balance::numeric),0)::float as outstanding, coalesce((select sum(total::numeric) from purchase_invoices where date >= date_trunc('month',current_date) and status='active'),0)::float as monthly_purchases from suppliers`,
+      ),
+      db.execute(
+        sql`select s.id,s.name,s.supplier_code,coalesce(sum(p.total::numeric),0)::float as purchases,coalesce(sum(p.remaining_amount::numeric),0)::float as outstanding from suppliers s left join purchase_invoices p on p.supplier_id=s.id and p.status='active' group by s.id order by purchases desc limit 8`,
+      ),
+    ]);
+    return json({
+      ...(summary.rows[0] ?? {}),
+      topSuppliers: top.rows,
+    });
+  }
+
+  if (method === "GET" && id && parts[3] === "profile") {
+    const supplier = await db.query.suppliersTable.findFirst({
+      where: eq(suppliersTable.id, id),
+    });
+    if (!supplier) return error("المورد غير موجود", 404);
+    const [invoices, products, transactions, accountSummary] = await Promise.all([
+      db.execute(
+        sql`select * from purchase_invoices where supplier_id=${id} order by date desc limit 30`,
+      ),
+      db.execute(
+        sql`select sp.*,p.name_ar,p.name from supplier_products sp left join products p on p.id=sp.product_id where sp.supplier_id=${id} order by sp.is_preferred desc,sp.updated_at desc`,
+      ),
+      db.execute(
+        sql`select id,transaction_no,transaction_date,amount,payment_method,approval_status,description,reference_no,requested_by_name,notes,executed_at
+            from financial_transactions
+           where source_type='purchase_invoice'
+             and source_id in (select id::text from purchase_invoices where supplier_id=${id})
+           order by transaction_date desc, id desc limit 100`,
+      ),
+      db.execute(
+        sql`select
+              count(*)::int as invoice_count,
+              coalesce(sum(total::numeric), 0)::float as total_purchases,
+              coalesce(sum(paid_amount::numeric), 0)::float as total_paid,
+              coalesce(sum(remaining_amount::numeric), 0)::float as total_remaining,
+              max((select ft.executed_at from financial_transactions ft where ft.source_type='purchase_invoice' and ft.source_id=pi.id::text and ft.approval_status='executed' order by ft.executed_at desc nulls last limit 1)) as last_payment_date
+            from purchase_invoices pi
+           where pi.supplier_id=${id} and pi.status='active'`,
+      ),
+    ]);
+    return json({
+      supplier,
+      invoices: invoices.rows,
+      products: products.rows,
+      payments: transactions.rows,
+      outstandingBalance: Number(supplier.balance ?? 0),
+      accountSummary: accountSummary.rows[0] ?? {
+        invoice_count: 0,
+        total_purchases: 0,
+        total_paid: 0,
+        total_remaining: 0,
+        last_payment_date: null,
+      },
+    });
+  }
+
+  if (method === "POST" && id && parts[3] === "products") {
+    const b = await body(req);
+    const productId = Number(b?.productId);
+    if (!Number.isInteger(productId) || productId <= 0)
+      return error("المنتج مطلوب", 400);
+    await db.execute(
+      sql`insert into supplier_products(supplier_id,product_id,last_purchase_price,supplier_sku,supplier_barcode,is_default,is_preferred,updated_at) values(${id},${productId},${Math.max(0, Number(b?.lastPurchasePrice) || 0)},${nullableText(b?.supplierSku)},${nullableText(b?.supplierBarcode)},${b?.isDefault === true},${b?.isPreferred === true},now()) on conflict(supplier_id,product_id) do update set last_purchase_price=excluded.last_purchase_price,supplier_sku=excluded.supplier_sku,supplier_barcode=excluded.supplier_barcode,is_default=excluded.is_default,is_preferred=excluded.is_preferred,updated_at=now()`,
+    );
+    return json({ supplierId: id, productId });
+  }
+
+  if (method === "GET" && parts[2] === "search") {
+    const q = `%${String(req.nextUrl.searchParams.get("q") ?? "").trim()}%`;
+    const result = await db.execute(
+      sql`select * from suppliers where is_active=1 and status='active' and (name ilike ${q} or coalesce(phone,'') ilike ${q} or coalesce(supplier_code,'') ilike ${q} or coalesce(company,'') ilike ${q}) order by name limit 30`,
+    );
+    return json(result.rows);
+  }
+
   if (method === "GET" && !id) {
     const rows = await db
       .select()
@@ -62041,18 +62038,19 @@ async function handleDailyCash(
     const payload = await body(req);
     const date = String(payload?.reportDate ?? "");
     if (!date) return error("التاريخ مطلوب", 400);
+    if (auth.role !== "admin") return error("إعادة فتح اليوم تتطلب صلاحية مدير", 403);
+    const reason = reopenDailyCashReasonSchema.safeParse(payload?.reason ?? "");
+    if (!reason.success) return validationError("daily-cash.reopen", reason);
     try {
-      const row = await reopenDailyCashDay(date, financeActor());
-      void logAdminActivity(
-        req,
-        "daily_cash_day_reopened",
-        "daily_cash_report",
-        undefined,
-        { reportDate: row.reportDate },
-      );
+      const row = await reopenDailyCashDay(date, financeActor(), reason.data, {
+        ipAddress: ip(req),
+        userAgent: req.headers.get("user-agent"),
+      });
       return json(row);
-    } catch (err: any) {
-      return error(err?.message || "تعذّر إعادة فتح اليوم", 403);
+    } catch (err) {
+      const requestId = makeRequestId(req.headers.get("x-request-id"));
+      console.error("Daily cash reopening failed", { requestId, actorId: auth.id, error: safeServerError(err) });
+      return error("تعذّرت إعادة فتح اليوم", 500, { code: "DATABASE_ERROR", requestId, retryable: false });
     }
   }
 
@@ -64831,9 +64829,8 @@ async function createPhotographyCollectionRequest(
   }
 }
 
-async function finalizePhotographyPaymentRequest(
+async function rejectPhotographyPaymentRequest(
   transaction: any,
-  approved: boolean,
   reviewer: FinancialActor,
   reason?: string | null,
 ) {
@@ -64851,80 +64848,30 @@ async function finalizePhotographyPaymentRequest(
   });
   if (!order) return;
   const reviewerId = reviewer.id ?? null;
-  if (!approved) {
-    await db
-      .update(photographyPaymentRequestsTable)
-      .set({
-        status: "rejected",
-        reviewedByStaffId: reviewerId,
-        reviewedByName: reviewer.name,
-        reviewedAt: new Date(),
-      })
-      .where(eq(photographyPaymentRequestsTable.id, request.id));
-    await db.insert(photographyOrderEventsTable).values({
-      orderId: order.id,
-      staffId: reviewerId,
-      staffName: reviewer.name,
-      type: "payment_rejected",
-      fromStatus: order.status,
-      toStatus: order.status,
-      note: reason ?? null,
-    });
-    void createNotification({
-      audienceType: "admin",
-      staffId: request.staffId,
-      type: "photography_payment_rejected",
-      title: "تم رفض دفعة التصوير",
-      body: `${order.orderNo} - ${formatCurrency(request.amount)}`,
-      entityType: "photography_order",
-      entityId: order.id,
-      href: `/staff/photography/orders/${order.id}`,
-    });
-    return;
-  }
-  const amount = Number(request.amount);
-  const paidAmount = Math.min(
-    Number(order.totalAmount),
-    Number(order.paidAmount) + amount,
-  );
-  const remainingAmount = Math.max(0, Number(order.totalAmount) - paidAmount);
-  const paymentStatus =
-    remainingAmount <= 0 ? "paid" : paidAmount > 0 ? "partial" : "unpaid";
-  await db.transaction(async (tx) => {
-    await tx
-      .update(photographyOrdersTable)
-      .set({
-        paidAmount: String(paidAmount),
-        remainingAmount: String(remainingAmount),
-        paymentStatus,
-        updatedAt: new Date(),
-      })
-      .where(eq(photographyOrdersTable.id, order.id));
-    await tx
-      .update(photographyPaymentRequestsTable)
-      .set({
-        status: "approved",
-        reviewedByStaffId: reviewerId,
-        reviewedByName: reviewer.name,
-        reviewedAt: new Date(),
-      })
-      .where(eq(photographyPaymentRequestsTable.id, request.id));
-    await tx.insert(photographyOrderEventsTable).values({
-      orderId: order.id,
-      staffId: reviewerId,
-      staffName: reviewer.name,
-      type: "payment_approved",
-      fromStatus: order.status,
-      toStatus: order.status,
-      note: reason ?? null,
-    });
+  await db
+    .update(photographyPaymentRequestsTable)
+    .set({
+      status: "rejected",
+      reviewedByStaffId: reviewerId,
+      reviewedByName: reviewer.name,
+      reviewedAt: new Date(),
+    })
+    .where(eq(photographyPaymentRequestsTable.id, request.id));
+  await db.insert(photographyOrderEventsTable).values({
+    orderId: order.id,
+    staffId: reviewerId,
+    staffName: reviewer.name,
+    type: "payment_rejected",
+    fromStatus: order.status,
+    toStatus: order.status,
+    note: reason ?? null,
   });
   void createNotification({
     audienceType: "admin",
     staffId: request.staffId,
-    type: "photography_payment_approved",
-    title: "تم اعتماد دفعة التصوير",
-    body: `${order.orderNo} - ${formatCurrency(amount)}`,
+    type: "photography_payment_rejected",
+    title: "تم رفض دفعة التصوير",
+    body: `${order.orderNo} - ${formatCurrency(request.amount)}`,
     entityType: "photography_order",
     entityId: order.id,
     href: `/staff/photography/orders/${order.id}`,
@@ -73056,12 +73003,18 @@ async function handleMasterCash(
             id,
             financeUser,
             nullableText(payload?.note),
-          );
-          await finalizePhotographyPaymentRequest(
-            row,
-            true,
-            financeUser,
-            nullableText(payload?.note),
+            ({ staffId, orderId, orderNo, amount }) => {
+              void createNotification({
+                audienceType: "admin",
+                staffId,
+                type: "photography_payment_approved",
+                title: "تم اعتماد دفعة التصوير",
+                body: `${orderNo} - ${formatCurrency(amount)}`,
+                entityType: "photography_order",
+                entityId: orderId,
+                href: `/staff/photography/orders/${orderId}`,
+              });
+            },
           );
           void logAdminActivity(
             req,
@@ -73137,9 +73090,8 @@ async function handleMasterCash(
           financeUser,
           String(payload?.reason ?? ""),
         );
-        await finalizePhotographyPaymentRequest(
+        await rejectPhotographyPaymentRequest(
           row,
-          false,
           financeUser,
           row.rejectionReason,
         );
@@ -75483,7 +75435,8 @@ async function handleAccounting(
           : type === "outstanding"
             ? sql`coalesce(sum(remaining), 0) > 0`
             : type === "overdue"
-              ? sql`coalesce(sum(remaining), 0) > 0 AND min(due_date) < current_date`
+              ? sql`coalesce(sum(remaining), 0) > 0
+                AND count(*) FILTER (WHERE remaining > 0 AND due_date < current_date) > 0`
               : sql`true`;
       const rows = await db.execute(sql`
         WITH ledger AS (
@@ -75518,7 +75471,7 @@ async function handleAccounting(
           coalesce(sum(remaining), 0)::float AS remaining,
           count(*) FILTER (WHERE remaining > 0)::int AS open_invoices,
           max(date)::text AS last_invoice_date,
-          min(due_date)::text AS oldest_due_date
+           (min(due_date) FILTER (WHERE remaining > 0))::text AS oldest_due_date
         FROM filtered
         GROUP BY coalesce(nullif(phone_key, ''), 'customer:' || coalesce(customer_id::text, customer_name))
         HAVING ${receivablesHaving}

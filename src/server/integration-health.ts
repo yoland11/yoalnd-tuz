@@ -1,7 +1,6 @@
 import { sql } from "drizzle-orm";
 import { db } from "@workspace/db";
-import { partnershipCashPredicate } from "./vehicle-partnership/financial-classification";
-import { equipmentRentalCashPredicate } from "./equipment-rental-classification";
+import { masterCashSignedAmountSql } from "./master-cash-box";
 
 /**
  * Cross-module oversight: a read-only health monitor, the cashbox drift used by
@@ -68,26 +67,23 @@ export async function computeCashboxDrift(): Promise<{
   expected: number;
   drift: number;
 }> {
-  const box = rows(
+  const balance = rows(
     await db.execute(sql`
-      select opening_balance, current_balance from master_cash_box order by id limit 1
+      SELECT current_balance AS stored, expected, expected - current_balance AS drift
+      FROM (
+        SELECT current_balance,
+          opening_balance + (
+            SELECT coalesce(sum(${masterCashSignedAmountSql()}), 0)
+            FROM financial_transactions
+            WHERE approval_status = 'executed'
+          ) AS expected
+        FROM master_cash_box
+        WHERE code = 'MASTER'
+      ) as balance
     `),
   )[0];
-  const totals = rows(
-    await db.execute(sql`
-      select
-        coalesce(sum(case when direction = 'revenue' then amount else 0 end), 0) as revenue,
-        coalesce(sum(case when direction = 'expense' then amount else 0 end), 0) as expenses
-      from financial_transactions
-      where approval_status = 'executed'
-        and ${partnershipCashPredicate({sourceType:sql`source_type`,transactionType:sql`transaction_type`})}
-        and ${equipmentRentalCashPredicate({sourceType:sql`source_type`,transactionType:sql`transaction_type`})}
-    `),
-  )[0];
-  const opening = money(box?.opening_balance);
-  const stored = money(box?.current_balance);
-  const expected = money(opening + money(totals?.revenue) - money(totals?.expenses));
-  return { stored, expected, drift: money(expected - stored) };
+  if (!balance) throw new Error("الصندوق الرئيسي غير مهيأ");
+  return { stored: money(balance.stored), expected: money(balance.expected), drift: money(balance.drift) };
 }
 
 async function buildSystemHealth(): Promise<HealthReport> {

@@ -30,6 +30,9 @@ import {
   salesInvoicesTable,
   companyLoansTable,
   companyLoanRepaymentsTable,
+  photographyOrdersTable,
+  photographyOrderEventsTable,
+  photographyPaymentRequestsTable,
   vehicleExpensesTable,
 } from "@workspace/db";
 import { isPaymentStateSourceType, reconcilePaymentState } from "./payment-state";
@@ -121,6 +124,34 @@ function balanceSheetTransferSql() {
 
 function cashImpactSql() {
   return sql`(${partnershipCashPredicate({sourceType:sql`${financialTransactionsTable.sourceType}`,transactionType:sql`${financialTransactionsTable.transactionType}`})} AND ${equipmentRentalCashPredicate({sourceType:sql`${financialTransactionsTable.sourceType}`,transactionType:sql`${financialTransactionsTable.transactionType}`})})`;
+}
+
+/** Signed change to MASTER for a single executed financial transaction. */
+export function masterCashSignedAmountSql() {
+  return sql`CASE
+    WHEN ${financialTransactionsTable.sourceType} = 'asset_sale' OR ${financialTransactionsTable.transactionType} = 'asset_sale' THEN
+      COALESCE((
+        SELECT SUM(CASE ${financialLedgerEntriesTable.entrySide}
+          WHEN 'debit' THEN ${financialLedgerEntriesTable.amount}
+          WHEN 'credit' THEN -${financialLedgerEntriesTable.amount}
+        END)
+        FROM ${financialLedgerEntriesTable}
+        JOIN ${financialAccountsTable} ON ${financialAccountsTable.id} = ${financialLedgerEntriesTable.accountId}
+        WHERE ${financialLedgerEntriesTable.transactionId} = ${financialTransactionsTable.id}
+          AND ${financialAccountsTable.code} = '1000'
+      ), CASE
+        WHEN ${financialTransactionsTable.transactionType} = 'asset_sale'
+          AND ${financialTransactionsTable.reversedTransactionId} IS NULL
+          AND ${financialTransactionsTable.paymentMethod} <> 'transfer'
+          AND ${financialTransactionsTable.balanceAfter} - ${financialTransactionsTable.balanceBefore} > 0
+          AND ${financialTransactionsTable.balanceAfter} - ${financialTransactionsTable.balanceBefore} <= ${financialTransactionsTable.amount}
+        THEN ${financialTransactionsTable.balanceAfter} - ${financialTransactionsTable.balanceBefore}
+        ELSE 0
+      END)
+    WHEN ${cashImpactSql()} AND ${financialTransactionsTable.direction} = 'revenue' THEN ${financialTransactionsTable.amount}
+    WHEN ${cashImpactSql()} AND ${financialTransactionsTable.direction} = 'expense' THEN -${financialTransactionsTable.amount}
+    ELSE 0
+  END`;
 }
 
 /** Refunds of rent reduce collections revenue; their reversals restore it. */
@@ -524,8 +555,12 @@ export async function updateFinancialTransaction(
   const [saved] = await db
     .update(financialTransactionsTable)
     .set(update as any)
-    .where(eq(financialTransactionsTable.id, id))
+    .where(and(
+      eq(financialTransactionsTable.id, id),
+      eq(financialTransactionsTable.approvalStatus, existing.approvalStatus),
+    ))
     .returning();
+  if (!saved) throw new Error("تغيّرت حالة المعاملة، أعد المحاولة");
   await addAudit(
     id,
     "updated",
@@ -561,8 +596,12 @@ export async function submitFinancialTransaction(
       rejectionReason: null,
       updatedAt: new Date(),
     })
-    .where(eq(financialTransactionsTable.id, id))
+    .where(and(
+      eq(financialTransactionsTable.id, id),
+      eq(financialTransactionsTable.approvalStatus, existing.approvalStatus),
+    ))
     .returning();
+  if (!saved) throw new Error("تغيّرت حالة المعاملة، أعد المحاولة");
   await addAudit(
     id,
     "submitted",
@@ -636,8 +675,12 @@ export async function syncSourceFinancialRequest(
       rejectionReason: null,
       updatedAt: new Date(),
     })
-    .where(eq(financialTransactionsTable.id, id))
+    .where(and(
+      eq(financialTransactionsTable.id, id),
+      eq(financialTransactionsTable.approvalStatus, existing.approvalStatus),
+    ))
     .returning();
+  if (!saved) throw new Error("تغيّرت حالة المعاملة، أعد المحاولة");
   await addAudit(
     id,
     "source_synced",
@@ -695,8 +738,12 @@ export async function cancelFinancialTransactionRequest(
         rejectionReason: reason,
         updatedAt: new Date(),
       })
-      .where(eq(financialTransactionsTable.id, id))
+      .where(and(
+        eq(financialTransactionsTable.id, id),
+        eq(financialTransactionsTable.approvalStatus, existing.approvalStatus),
+      ))
       .returning();
+    if (!row) throw new FinancialApprovalError("تغيّرت حالة المعاملة، أعد المحاولة");
     // Some sources (orders, service bookings) project a payment onto the
     // document before approval. A cancelled request must not leave it paid:
     // rebuild the snapshot from approved money, exactly as approval does.
@@ -1304,10 +1351,18 @@ async function executePendingFinancialTransaction(
     return saved;
 }
 
+type PhotographyPaymentApproval = {
+  orderId: number;
+  orderNo: string;
+  staffId: number | null;
+  amount: string;
+};
+
 export async function approveAndExecuteFinancialTransaction(
   id: number,
   actor: FinancialActor,
   note?: string | null,
+  onPhotographyApproved?: (approval: PhotographyPaymentApproval) => void,
 ) {
   await ensureMasterCashBoxTables();
   if (!canApproveFinancialTransactions(actor))
@@ -1318,9 +1373,49 @@ export async function approveAndExecuteFinancialTransaction(
   if (!pending) throw new FinancialApprovalError("المعاملة غير موجودة", 404);
   // The sole authorised role is the principal administrator. They may also
   // approve their own request, because no delegated role can post cash.
-  return db.transaction((tx) =>
-    executePendingFinancialTransaction(tx, id, actor, note),
-  );
+  const { transaction, photography } = await db.transaction(async (tx) => {
+    const transaction = await executePendingFinancialTransaction(tx, id, actor, note);
+    const photography = transaction.sourceType === "photography_order"
+      ? await approveLinkedPhotographyPayment(tx, transaction.id, transaction.amount, actor, note)
+      : null;
+    return { transaction, photography };
+  });
+  if (photography) onPhotographyApproved?.(photography);
+  return transaction;
+}
+
+async function approveLinkedPhotographyPayment(
+  tx: FinancialTransactionExecutor,
+  transactionId: number,
+  amount: string,
+  actor: FinancialActor,
+  note?: string | null,
+): Promise<PhotographyPaymentApproval | null> {
+  // Cash execution already reconciled the order using approved movements and allocations.
+  const [request] = await tx
+    .update(photographyPaymentRequestsTable)
+    .set({ status: "approved", reviewedByStaffId: actor.id, reviewedByName: actor.name, reviewedAt: new Date() })
+    .where(and(
+      eq(photographyPaymentRequestsTable.financialTransactionId, transactionId),
+      eq(photographyPaymentRequestsTable.status, "pending"),
+    ))
+    .returning({ orderId: photographyPaymentRequestsTable.orderId, staffId: photographyPaymentRequestsTable.staffId });
+  if (!request) return null;
+  const [order] = await tx
+    .select({ orderNo: photographyOrdersTable.orderNo, status: photographyOrdersTable.status })
+    .from(photographyOrdersTable)
+    .where(eq(photographyOrdersTable.id, request.orderId));
+  if (!order) throw new Error("طلب التصوير المرتبط بالدفعة غير موجود");
+  await tx.insert(photographyOrderEventsTable).values({
+    orderId: request.orderId,
+    staffId: actor.id,
+    staffName: actor.name,
+    type: "payment_approved",
+    fromStatus: order.status,
+    toStatus: order.status,
+    note: note ?? null,
+  });
+  return { ...request, orderNo: order.orderNo, amount };
 }
 
 /**
@@ -1473,8 +1568,12 @@ export async function rejectFinancialTransaction(
       rejectionReason: cleanReason,
       updatedAt: new Date(),
     })
-    .where(eq(financialTransactionsTable.id, id))
+    .where(and(
+      eq(financialTransactionsTable.id, id),
+      eq(financialTransactionsTable.approvalStatus, "pending"),
+    ))
     .returning();
+  if (!saved) throw new Error("تغيّرت حالة المعاملة، أعد المحاولة");
   const sourceId = Number(existing.sourceId);
   if (Number.isInteger(sourceId) && sourceId > 0) {
     if (existing.sourceType === "installment_payment") {
@@ -1630,6 +1729,14 @@ export async function reverseFinancialTransaction(
     if (original.reversedAt || original.reversalTxnId)
       throw new FinancialApprovalError("تم عكس هذه الحركة مسبقًا");
 
+    // Keep source and financial locks ahead of MASTER, and read prior
+    // reversals after any earlier cash writer commits.
+    const lock = await tx.execute(
+      sql`SELECT * FROM master_cash_box WHERE code = 'MASTER' FOR UPDATE`,
+    );
+    const cashRaw = (lock.rows?.[0] ?? {}) as any;
+    if (!cashRaw.id) throw new FinancialApprovalError("الصندوق الرئيسي غير مهيأ");
+
     const [priorReversal] = partnershipReversal ? [] : await tx
       .select({
         amount: sql<number>`coalesce(sum(${financialTransactionsTable.amount}::numeric), 0)::float`,
@@ -1645,7 +1752,7 @@ export async function reverseFinancialTransaction(
     const originalAmount = partnershipReversal ? 0 : money(original.amount);
     const alreadyReversedAmount = partnershipReversal ? 0 : money(priorReversal?.amount);
     const remainingReversible = partnershipReversal ? 0 : money(Math.max(originalAmount - alreadyReversedAmount, 0));
-    const requestedAmount = partnershipReversal ? 0 : options?.amount == null ? originalAmount : money(options.amount);
+    const requestedAmount = partnershipReversal ? 0 : options?.amount == null ? remainingReversible : money(options.amount);
     if (original.sourceType === "installment_payment" &&
       (Math.abs(requestedAmount-originalAmount)>.005 ||
         (options?.sourceType != null && options.sourceType !== original.sourceType) ||
@@ -1656,11 +1763,6 @@ export async function reverseFinancialTransaction(
     if (!partnershipReversal && (requestedAmount <= 0 || requestedAmount - remainingReversible > 0.005))
       throw new FinancialApprovalError("مبلغ العكس يتجاوز المبلغ المتبقي القابل للعكس");
 
-    const lock = await tx.execute(
-      sql`SELECT * FROM master_cash_box WHERE code = 'MASTER' FOR UPDATE`,
-    );
-    const cashRaw = (lock.rows?.[0] ?? {}) as any;
-    if (!cashRaw.id) throw new FinancialApprovalError("الصندوق الرئيسي غير مهيأ");
     let exactReversal: ReturnType<typeof calculatePartnershipCashReversal> | null = null;
     if (partnershipReversal) {
       const effect = resolvePartnershipFinancialEffect({...original,sourceEvent:original.sourceEvent??""});
@@ -1678,16 +1780,23 @@ export async function reverseFinancialTransaction(
       original.direction === "revenue" ? "expense" : "revenue";
     const amount = requestedAmount;
     const completesOriginal = partnershipReversal ? true : alreadyReversedAmount + amount >= originalAmount - 0.005;
-    const before = exactReversal ? 0 : money(cashRaw.current_balance);
-    const after = exactReversal ? 0 : money(
-      reverseDir === "revenue" ? before + amount : before - amount,
-    );
+    const assetSale = original.sourceType === "asset_sale" || original.transactionType === "asset_sale";
     const now = new Date();
 
     const originalLedgerEntries = partnershipReversal ? [] : await tx
       .select()
       .from(financialLedgerEntriesTable)
       .where(eq(financialLedgerEntriesTable.transactionId, original.id));
+    if (assetSale && !originalLedgerEntries.length)
+      throw new FinancialApprovalError("القيد الأصلي لبيع الأصل مفقود؛ راجع المحاسبة قبل إعادة محاولة العكس");
+
+    const scaledLedgerEntries = originalLedgerEntries.map((entry) => ({
+      accountId: entry.accountId,
+      entrySide: entry.entrySide === "debit" ? "credit" : "debit",
+      amount: assetSale && amount === originalAmount
+        ? entry.amount
+        : String(money(money(entry.amount) * (originalAmount > 0 ? amount / originalAmount : 1))),
+    }));
 
     const [cashAccount] = await tx
       .select()
@@ -1709,6 +1818,20 @@ export async function reverseFinancialTransaction(
     if (partnershipReversal && (cashAccount.accountType!=="asset" || cashAccount.isActive!==true || counterAccount.accountType!=="liability" || counterAccount.isActive!==true))
       throw new FinancialApprovalError("حسابات عكس صرف الشراكة غير مكتملة أو غير مصنفة بصورة صحيحة");
 
+    // The asset sale amount includes noncash proceeds. Use the same
+    // signed cash legs that will be written to the reversal journal.
+    const assetCashLegs = assetSale
+      ? scaledLedgerEntries.filter((entry) => entry.accountId === cashAccount.id)
+      : [];
+    const assetCashDebit = assetCashLegs.find((entry) => entry.entrySide === "debit")?.amount ?? "0";
+    const assetCashCredit = assetCashLegs.find((entry) => entry.entrySide === "credit")?.amount ?? "0";
+    const cashBefore = String(cashRaw.current_balance);
+    const balanceBefore = exactReversal?.before ?? (assetSale ? cashBefore : String(money(cashBefore)));
+    const nominalCashDelta = reverseDir === "revenue" ? amount : -amount;
+    const balanceAfter = exactReversal?.after ?? (assetSale
+      ? sql`${cashBefore}::numeric + ${assetCashDebit}::numeric - ${assetCashCredit}::numeric`
+      : String(money(Number(balanceBefore) + nominalCashDelta)));
+
     // 1) Create the reverse (adjustment) entry — executed immediately.
     const [insertedRaw] = await tx
       .insert(financialTransactionsTable)
@@ -1723,7 +1846,7 @@ export async function reverseFinancialTransaction(
           partnershipReversal?.description ?? options?.description ??
           `عكس الحركة ${original.transactionNo}: ${cleanReason}`,
         paymentMethod: original.paymentMethod,
-        sourceType: options?.sourceType ?? original.sourceType,
+        sourceType: assetSale ? "asset_sale" : options?.sourceType ?? original.sourceType,
         sourceId: options?.sourceId == null ? original.sourceId : String(options.sourceId),
         sourceEvent: options?.sourceEvent ?? "reversal",
         idempotencyKey: partnershipReversal?.idempotencyKey ?? options?.idempotencyKey ?? `reversal:${original.id}`,
@@ -1736,8 +1859,8 @@ export async function reverseFinancialTransaction(
         executedBy: actor.id,
         executedByName: actor.name,
         executedAt: now,
-        balanceBefore: exactReversal?.before ?? String(before),
-        balanceAfter: exactReversal?.after ?? String(after),
+        balanceBefore,
+        balanceAfter,
         reversedTransactionId: original.id,
         reversalReason: cleanReason,
         reversedBy: actor.id,
@@ -1760,17 +1883,10 @@ export async function reverseFinancialTransaction(
         exactReversal
           ? [{transactionId:reverse.id,accountId:cashAccount.id,entrySide:"debit",amount:exactReversal.amount,description:reverse.description},
              {transactionId:reverse.id,accountId:counterAccount.id,entrySide:"credit",amount:exactReversal.amount,description:reverse.description}]
-          : originalLedgerEntries.length
-          ? originalLedgerEntries.map((entry) => ({
+          : scaledLedgerEntries.length
+          ? scaledLedgerEntries.map((entry) => ({
+              ...entry,
               transactionId: reverse.id,
-              accountId: entry.accountId,
-              entrySide: entry.entrySide === "debit" ? "credit" : "debit",
-              amount: String(
-                money(
-                  money(entry.amount) *
-                    (originalAmount > 0 ? amount / originalAmount : 1),
-                ),
-              ),
               description: reverse.description,
             }))
           : reverseDir === "revenue"
@@ -1911,31 +2027,35 @@ export async function reverseFinancialTransaction(
       });
     }
 
-    // 4) Recompute master balance from executed entries (_reversal nets to zero).
+    // 4) Recompute the MASTER balance and operating totals after the reversal.
     const [tot] = exactReversal ? [] : await tx
       .select({
-        cashNet: sql<number>`coalesce(sum(case when ${financialTransactionsTable.approvalStatus}='executed' and ${cashImpactSql()} and ${financialTransactionsTable.direction}='revenue' then ${financialTransactionsTable.amount}::numeric when ${financialTransactionsTable.approvalStatus}='executed' and ${cashImpactSql()} and ${financialTransactionsTable.direction}='expense' then -${financialTransactionsTable.amount}::numeric else 0 end),0)::float`,
-        revenue: sql<number>`coalesce(sum(case
-        when ${financialTransactionsTable.approvalStatus}='executed' and not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction}='revenue' and NOT ${operatingReversalSql()} then ${financialTransactionsTable.amount}::numeric
-        when ${financialTransactionsTable.approvalStatus}='executed' and not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction}='expense' and ${operatingReversalSql()} then -${financialTransactionsTable.amount}::numeric
-        else 0 end),0)::float`,
-        expenses: sql<number>`coalesce(sum(case
-        when ${financialTransactionsTable.approvalStatus}='executed' and not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction}='expense' and NOT ${operatingReversalSql()} then ${financialTransactionsTable.amount}::numeric
-        when ${financialTransactionsTable.approvalStatus}='executed' and not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction}='revenue' and ${operatingReversalSql()} then -${financialTransactionsTable.amount}::numeric
-        else 0 end),0)::float`,
+        cashNet: sql<string>`coalesce(sum(${masterCashSignedAmountSql()}), 0)::text`,
+        revenue: sql<string>`coalesce(sum(case
+        when not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction}='revenue' and NOT ${operatingReversalSql()} then ${financialTransactionsTable.amount}::numeric
+        when not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction}='expense' and ${operatingReversalSql()} then -${financialTransactionsTable.amount}::numeric
+        else 0 end),0)::text`,
+        expenses: sql<string>`coalesce(sum(case
+        when not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction}='expense' and NOT ${operatingReversalSql()} then ${financialTransactionsTable.amount}::numeric
+        when not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction}='revenue' and ${operatingReversalSql()} then -${financialTransactionsTable.amount}::numeric
+        else 0 end),0)::text`,
       })
-      .from(financialTransactionsTable);
-    const revenue = exactReversal ? 0 : money(tot?.revenue);
-    const expenses = exactReversal ? 0 : money(tot?.expenses);
-    const current = exactReversal ? 0 : money(money(cashRaw.opening_balance) + money(tot?.cashNet));
+      .from(financialTransactionsTable)
+      .where(eq(financialTransactionsTable.approvalStatus, "executed"));
+    const rebuilt = exactReversal ?? {
+      after: sql`${masterCashBoxTable.openingBalance} + ${tot.cashNet}::numeric`,
+      totalRevenue: tot.revenue,
+      totalExpenses: tot.expenses,
+      netProfit: sql`${tot.revenue}::numeric - ${tot.expenses}::numeric`,
+    };
     await tx
       .update(masterCashBoxTable)
       .set({
-        currentBalance: exactReversal?.after ?? String(current),
-        availableBalance: exactReversal?.after ?? String(current),
-        totalRevenue: exactReversal?.totalRevenue ?? String(revenue),
-        totalExpenses: exactReversal?.totalExpenses ?? String(expenses),
-        netProfit: exactReversal?.netProfit ?? String(money(revenue - expenses)),
+        currentBalance: rebuilt.after,
+        availableBalance: rebuilt.after,
+        totalRevenue: rebuilt.totalRevenue,
+        totalExpenses: rebuilt.totalExpenses,
+        netProfit: rebuilt.netProfit,
         version: Number(cashRaw.version ?? 0) + 1,
         updatedBy: actor.id,
         updatedByName: actor.name,
@@ -2100,7 +2220,7 @@ export async function listFinancialTransactions(input: unknown) {
   }
   const where = conditions.length ? and(...conditions) : undefined;
   const offset = (filters.page - 1) * filters.limit;
-  const [rows, countRows, totals] = await Promise.all([
+  const [rows, [totals]] = await Promise.all([
     db
       .select()
       .from(financialTransactionsTable)
@@ -2112,11 +2232,8 @@ export async function listFinancialTransactions(input: unknown) {
       .limit(filters.limit)
       .offset(offset),
     db
-      .select({ count: sql<number>`count(*)::int` })
-      .from(financialTransactionsTable)
-      .where(where),
-    db
       .select({
+        count: sql<number>`count(*)::int`,
         revenue: sql<number>`coalesce(sum(case when ${financialTransactionsTable.direction} = 'revenue' and ${financialTransactionsTable.approvalStatus} = 'executed' and not ${balanceSheetTransferSql()} and NOT ${operatingReversalSql()} then ${financialTransactionsTable.amount}::numeric when ${financialTransactionsTable.direction} = 'expense' and ${financialTransactionsTable.approvalStatus} = 'executed' and not ${balanceSheetTransferSql()} and ${operatingReversalSql()} then -${financialTransactionsTable.amount}::numeric else 0 end),0)::float`,
         expenses: sql<number>`coalesce(sum(case when ${financialTransactionsTable.direction} = 'expense' and ${financialTransactionsTable.approvalStatus} = 'executed' and not ${balanceSheetTransferSql()} and NOT ${operatingReversalSql()} then ${financialTransactionsTable.amount}::numeric when ${financialTransactionsTable.direction} = 'revenue' and ${financialTransactionsTable.approvalStatus} = 'executed' and not ${balanceSheetTransferSql()} and ${operatingReversalSql()} then -${financialTransactionsTable.amount}::numeric else 0 end),0)::float`,
         pending: sql<number>`coalesce(sum(case when ${financialTransactionsTable.approvalStatus} = 'pending' then ${financialTransactionsTable.amount}::numeric else 0 end),0)::float`,
@@ -2129,13 +2246,13 @@ export async function listFinancialTransactions(input: unknown) {
     data: await attachBookingLinks(db, await attachFinancialCounterparties(rows)),
     page: filters.page,
     limit: filters.limit,
-    total: countRows[0]?.count ?? 0,
+    total: totals.count,
     totals: {
-      revenue: money(totals[0]?.revenue),
-      expenses: money(totals[0]?.expenses),
-      net: money(money(totals[0]?.revenue) - money(totals[0]?.expenses)),
-      pending: money(totals[0]?.pending),
-      sumAmount: money(totals[0]?.sumAmount),
+      revenue: money(totals.revenue),
+      expenses: money(totals.expenses),
+      net: money(money(totals.revenue) - money(totals.expenses)),
+      pending: money(totals.pending),
+      sumAmount: money(totals.sumAmount),
     },
   };
 }
@@ -2177,46 +2294,46 @@ export async function getFinancialTransaction(id: number) {
 
 export async function recalculateMasterCashBox(actor?: FinancialActor) {
   await ensureMasterCashBoxTables();
-  const [totals] = await db
-    .select({
-      cashNet: sql<number>`coalesce(sum(case
-      when ${financialTransactionsTable.approvalStatus} = 'executed' and ${cashImpactSql()} and ${financialTransactionsTable.direction} = 'revenue' then ${financialTransactionsTable.amount}::numeric
-      when ${financialTransactionsTable.approvalStatus} = 'executed' and ${cashImpactSql()} and ${financialTransactionsTable.direction} = 'expense' then -${financialTransactionsTable.amount}::numeric
-      else 0 end),0)::float`,
-      revenue: sql<number>`coalesce(sum(case
-      when ${financialTransactionsTable.approvalStatus} = 'executed' and not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction} = 'revenue' and NOT ${operatingReversalSql()} then ${financialTransactionsTable.amount}::numeric
-      when ${financialTransactionsTable.approvalStatus} = 'executed' and not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction} = 'expense' and ${operatingReversalSql()} then -${financialTransactionsTable.amount}::numeric
-      else 0 end),0)::float`,
-      expenses: sql<number>`coalesce(sum(case
-      when ${financialTransactionsTable.approvalStatus} = 'executed' and not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction} = 'expense' and NOT ${operatingReversalSql()} then ${financialTransactionsTable.amount}::numeric
-      when ${financialTransactionsTable.approvalStatus} = 'executed' and not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction} = 'revenue' and ${operatingReversalSql()} then -${financialTransactionsTable.amount}::numeric
-      else 0 end),0)::float`,
-    })
-    .from(financialTransactionsTable);
-  const [cashBox] = await db
-    .select()
-    .from(masterCashBoxTable)
-    .where(eq(masterCashBoxTable.code, "MASTER"))
-    .limit(1);
-  if (!cashBox) throw new Error("الصندوق الرئيسي غير مهيأ");
-  const revenue = money(totals?.revenue);
-  const expenses = money(totals?.expenses);
-  const current = money(cashBox.openingBalance) + money(totals?.cashNet);
-  const [saved] = await db
-    .update(masterCashBoxTable)
-    .set({
-      currentBalance: String(current),
-      availableBalance: String(current),
-      totalRevenue: String(revenue),
-      totalExpenses: String(expenses),
-      netProfit: String(money(revenue - expenses)),
-      updatedBy: actor?.id ?? null,
-      updatedByName: actor?.name ?? "النظام",
-      updatedAt: new Date(),
-    })
-    .where(eq(masterCashBoxTable.id, cashBox.id))
-    .returning();
-  return saved;
+  return db.transaction(async (tx) => {
+    const [cashBox] = await tx
+      .select({ id: masterCashBoxTable.id })
+      .from(masterCashBoxTable)
+      .where(eq(masterCashBoxTable.code, "MASTER"))
+      .limit(1)
+      .for("update");
+    if (!cashBox) throw new Error("الصندوق الرئيسي غير مهيأ");
+
+    const [totals] = await tx
+      .select({
+        cashNet: sql<string>`coalesce(sum(${masterCashSignedAmountSql()}), 0)::text`,
+        revenue: sql<string>`coalesce(sum(case
+        when not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction} = 'revenue' and NOT ${operatingReversalSql()} then ${financialTransactionsTable.amount}
+        when not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction} = 'expense' and ${operatingReversalSql()} then -${financialTransactionsTable.amount}
+        else 0 end), 0)::text`,
+        expenses: sql<string>`coalesce(sum(case
+        when not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction} = 'expense' and NOT ${operatingReversalSql()} then ${financialTransactionsTable.amount}
+        when not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction} = 'revenue' and ${operatingReversalSql()} then -${financialTransactionsTable.amount}
+        else 0 end), 0)::text`,
+      })
+      .from(financialTransactionsTable)
+      .where(eq(financialTransactionsTable.approvalStatus, "executed"));
+    const current = sql`${masterCashBoxTable.openingBalance} + ${totals.cashNet}::numeric`;
+    const [saved] = await tx
+      .update(masterCashBoxTable)
+      .set({
+        currentBalance: current,
+        availableBalance: current,
+        totalRevenue: totals.revenue,
+        totalExpenses: totals.expenses,
+        netProfit: sql`${totals.revenue}::numeric - ${totals.expenses}::numeric`,
+        updatedBy: actor?.id ?? null,
+        updatedByName: actor?.name ?? "النظام",
+        updatedAt: new Date(),
+      })
+      .where(eq(masterCashBoxTable.id, cashBox.id))
+      .returning();
+    return saved;
+  });
 }
 
 export async function getMasterCashDashboard() {
@@ -2235,6 +2352,16 @@ export async function getMasterCashDashboard() {
       expenses: sql<number>`coalesce(sum(case when ${financialTransactionsTable.approvalStatus}='executed' and not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction}='expense' and NOT ${operatingReversalSql()} then ${financialTransactionsTable.amount}::numeric when ${financialTransactionsTable.approvalStatus}='executed' and not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction}='revenue' and ${operatingReversalSql()} then -${financialTransactionsTable.amount}::numeric else 0 end),0)::float`,
     })
     .from(financialTransactionsTable);
+  const executedOperatingTotals = {
+    revenue: sql<number>`coalesce(sum(case
+      when not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction} = 'revenue' and NOT ${operatingReversalSql()} then ${financialTransactionsTable.amount}::numeric
+      when not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction} = 'expense' and ${operatingReversalSql()} then -${financialTransactionsTable.amount}::numeric
+      else 0 end), 0)::float`,
+    expenses: sql<number>`coalesce(sum(case
+      when not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction} = 'expense' and NOT ${operatingReversalSql()} then ${financialTransactionsTable.amount}::numeric
+      when not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction} = 'revenue' and ${operatingReversalSql()} then -${financialTransactionsTable.amount}::numeric
+      else 0 end), 0)::float`,
+  };
   const [
     todayTotals,
     pending,
@@ -2243,12 +2370,10 @@ export async function getMasterCashDashboard() {
     damage,
     departmentRows,
     trendRows,
+    activity,
   ] = await Promise.all([
     db
-      .select({
-        revenue: sql<number>`coalesce(sum(case when ${financialTransactionsTable.direction}='revenue' and not ${balanceSheetTransferSql()} and NOT ${operatingReversalSql()} then ${financialTransactionsTable.amount}::numeric when ${financialTransactionsTable.direction}='expense' and not ${balanceSheetTransferSql()} and ${operatingReversalSql()} then -${financialTransactionsTable.amount}::numeric else 0 end),0)::float`,
-        expenses: sql<number>`coalesce(sum(case when ${financialTransactionsTable.direction}='expense' and not ${balanceSheetTransferSql()} and NOT ${operatingReversalSql()} then ${financialTransactionsTable.amount}::numeric when ${financialTransactionsTable.direction}='revenue' and not ${balanceSheetTransferSql()} and ${operatingReversalSql()} then -${financialTransactionsTable.amount}::numeric else 0 end),0)::float`,
-      })
+      .select(executedOperatingTotals)
       .from(financialTransactionsTable)
       .where(
         and(
@@ -2294,8 +2419,7 @@ export async function getMasterCashDashboard() {
     db
       .select({
         department: financialTransactionsTable.department,
-        revenue: sql<number>`coalesce(sum(case when not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction}='revenue' and NOT ${operatingReversalSql()} then ${financialTransactionsTable.amount}::numeric when not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction}='expense' and ${operatingReversalSql()} then -${financialTransactionsTable.amount}::numeric else 0 end),0)::float`,
-        expenses: sql<number>`coalesce(sum(case when not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction}='expense' and NOT ${operatingReversalSql()} then ${financialTransactionsTable.amount}::numeric when not ${balanceSheetTransferSql()} and ${financialTransactionsTable.direction}='revenue' and ${operatingReversalSql()} then -${financialTransactionsTable.amount}::numeric else 0 end),0)::float`,
+        ...executedOperatingTotals,
       })
       .from(financialTransactionsTable)
       .where(
@@ -2312,6 +2436,25 @@ export async function getMasterCashDashboard() {
       FROM financial_transactions
       WHERE approval_status='executed' AND NOT ${balanceSheetTransferSql()} AND transaction_date >= (${today}::date - interval '11 months')
       GROUP BY to_char(transaction_date, 'YYYY-MM') ORDER BY month
+    `),
+    db.execute<{
+      last_posted: { id: number; transactionNo: string; transactionDate: string; amount: string } | null;
+      last_closing: { reportDate: string; closedByName: string } | null;
+    }>(sql`
+      SELECT (
+        SELECT json_build_object('id', id, 'transactionNo', transaction_no,
+          'transactionDate', transaction_date, 'amount', amount::text)
+        FROM financial_transactions
+        WHERE approval_status = 'executed'
+        ORDER BY coalesce(executed_at, transaction_time) DESC, id DESC
+        LIMIT 1
+      ) AS last_posted, (
+        SELECT json_build_object('reportDate', report_date, 'closedByName', closed_by_name)
+        FROM daily_cash_reports
+        WHERE status = 'closed'
+        ORDER BY closed_at DESC NULLS LAST, report_date DESC
+        LIMIT 1
+      ) AS last_closing
     `),
   ]);
 
@@ -2339,6 +2482,8 @@ export async function getMasterCashDashboard() {
     outstanding: money((outstanding.rows?.[0] as any)?.total),
     overdue: money((overdue.rows?.[0] as any)?.total),
     damageLosses: money(damage[0]?.total),
+    lastPosted: activity.rows[0].last_posted,
+    lastClosing: activity.rows[0].last_closing,
     departments: departmentRows
       .map((row) => ({
         department: row.department,

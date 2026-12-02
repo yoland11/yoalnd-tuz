@@ -1,10 +1,12 @@
-import { and, desc, eq, gte, ilike, lte, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, ilike, inArray, lte, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod/v4";
 import {
   db,
   employeeAdvanceRepaymentsTable,
   employeeAdvancesTable,
   employeeAdvanceSettingsTable,
+  financialTransactionsTable,
   staffTable,
 } from "@workspace/db";
 import {
@@ -425,38 +427,76 @@ export async function reversePayrollAdvanceDeductions(payrollReference: string, 
   });
 }
 
+function isIssuedAdvance(status: string) {
+  return status === "approved" || status === "paid" || status === "completed";
+}
+
+function confirmedAdvanceBalance(advance: { status: string; remainingAmount: number }) {
+  return advance.status === "approved" || advance.status === "paid" ? Math.max(0, advance.remainingAmount) : 0;
+}
+
+async function getDatedAdvanceRepayments(advanceIds: number[]) {
+  if (!advanceIds.length) return [];
+  const reversal = alias(financialTransactionsTable, "advance_repayment_reversal");
+  return db.select({
+    paymentDate: employeeAdvanceRepaymentsTable.paymentDate,
+    amount: employeeAdvanceRepaymentsTable.amount,
+    kind: employeeAdvanceRepaymentsTable.kind,
+    financialStatus: financialTransactionsTable.approvalStatus,
+    reversedAmount: sql<string>`COALESCE(SUM(${reversal.amount}), 0)`,
+  })
+    .from(employeeAdvanceRepaymentsTable)
+    .leftJoin(financialTransactionsTable, eq(financialTransactionsTable.id, employeeAdvanceRepaymentsTable.financialTransactionId))
+    .leftJoin(reversal, and(
+      eq(reversal.reversedTransactionId, employeeAdvanceRepaymentsTable.financialTransactionId),
+      eq(reversal.approvalStatus, "executed"),
+    ))
+    .where(inArray(employeeAdvanceRepaymentsTable.advanceId, advanceIds))
+    .groupBy(employeeAdvanceRepaymentsTable.id, financialTransactionsTable.approvalStatus);
+}
+
 export async function getEmployeeAdvanceSummary(employeeId: number) {
   const advances = await listEmployeeAdvances({ employeeId });
-  const totalAdvances = advances.filter((a) => ["paid", "completed", "approved"].includes(a.status)).reduce((sum, a) => sum + a.amount, 0);
-  const outstandingBalance = advances.reduce((sum, a) => sum + a.remainingAmount, 0);
-  const paidAmount = advances.reduce((sum, a) => sum + a.repaidAmount, 0);
+  const issued = advances.filter((advance) => isIssuedAdvance(advance.status));
+  const totalAdvances = issued.reduce((sum, advance) => sum + advance.amount, 0);
+  const outstandingBalance = issued.reduce((sum, advance) => sum + confirmedAdvanceBalance(advance), 0);
+  const paidAmount = issued.reduce((sum, advance) => sum + advance.repaidAmount, 0);
   const last = advances[0] ?? null;
   return { totalAdvances, outstandingBalance, paidAmount, remainingBalance: outstandingBalance, lastAdvanceDate: last?.requestDate ?? null, history: advances };
 }
 
 export async function getEmployeeAdvanceDashboard(input: unknown = {}) {
   const rows = await listEmployeeAdvances(input);
-  const active = rows.filter((r) => ["approved", "paid"].includes(r.status));
-  const totalOutstanding = rows.reduce((sum, r) => sum + r.remainingAmount, 0);
-  const totalRepaid = rows.reduce((sum, r) => sum + r.repaidAmount, 0);
-  const issued = rows.filter((r) => ["paid", "completed", "approved"].includes(r.status));
+  const active = rows.filter((row) => confirmedAdvanceBalance(row) > 0);
+  const totalOutstanding = active.reduce((sum, row) => sum + confirmedAdvanceBalance(row), 0);
+  const issued = rows.filter((row) => isIssuedAdvance(row.status));
+  const totalRepaid = issued.reduce((sum, row) => sum + row.repaidAmount, 0);
+  const repayments = await getDatedAdvanceRepayments(issued.map((row) => row.id));
   const monthly = new Map<string, { advances: number; repayments: number }>();
   for (const row of issued) {
     const key = String(row.requestDate).slice(0, 7);
     const value = monthly.get(key) ?? { advances: 0, repayments: 0 };
     value.advances += row.amount;
-    value.repayments += row.repaidAmount;
+    monthly.set(key, value);
+  }
+  for (const repayment of repayments) {
+    if (repayment.kind === "reversed_payroll" || (repayment.financialStatus && repayment.financialStatus !== "executed")) continue;
+    const amount = asNumber(asNumber(repayment.amount) - asNumber(repayment.reversedAmount));
+    if (amount <= 0) continue;
+    const key = repayment.paymentDate.slice(0, 7);
+    const value = monthly.get(key) ?? { advances: 0, repayments: 0 };
+    value.repayments += amount;
     monthly.set(key, value);
   }
   const departments = new Map<string, { count: number; outstanding: number }>();
   for (const row of rows) {
     const value = departments.get(row.department || "general") ?? { count: 0, outstanding: 0 };
-    value.count += 1; value.outstanding += row.remainingAmount; departments.set(row.department || "general", value);
+    value.count += 1; value.outstanding += confirmedAdvanceBalance(row); departments.set(row.department || "general", value);
   }
   const today = dateInBaghdad();
   return {
-    cards: { totalActiveAdvances: active.length, totalOutstanding, totalRepaid, totalPendingRequests: rows.filter((r) => r.status === "pending").length, averageAdvance: issued.length ? issued.reduce((s, r) => s + r.amount, 0) / issued.length : 0, highestAdvance: issued.reduce((max, r) => Math.max(max, r.amount), 0), overdueRepayments: rows.filter((r) => r.remainingAmount > 0 && !!r.dueDate && String(r.dueDate) < today).length },
-    recentlyApproved: rows.filter((r) => r.status === "paid").slice(0, 6), recentlyPaid: rows.filter((r) => r.repaidAmount > 0).slice(0, 6),
+    cards: { totalActiveAdvances: active.length, totalOutstanding, totalRepaid, totalPendingRequests: rows.filter((r) => r.status === "pending").length, averageAdvance: issued.length ? issued.reduce((s, r) => s + r.amount, 0) / issued.length : 0, highestAdvance: issued.reduce((max, r) => Math.max(max, r.amount), 0), overdueRepayments: active.filter((row) => row.dueDate && row.dueDate < today).length },
+    recentlyApproved: rows.filter((r) => r.status === "paid").slice(0, 6), recentlyPaid: issued.filter((r) => r.repaidAmount > 0).slice(0, 6),
     monthly: [...monthly.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([month, values]) => ({ month, ...values })),
     departments: [...departments.entries()].map(([department, values]) => ({ department, ...values })),
   };
@@ -464,5 +504,5 @@ export async function getEmployeeAdvanceDashboard(input: unknown = {}) {
 
 export async function getEmployeeAdvanceReport(input: unknown = {}) {
   const rows = await listEmployeeAdvances(input);
-  return rows.map((row) => ({ number: row.advanceNo, employee: row.employeeName, department: row.department, date: row.requestDate, type: row.advanceType, amount: row.amount, repaid: row.repaidAmount, outstanding: row.remainingAmount, status: row.status, notes: row.notes || "" }));
+  return rows.map((row) => ({ number: row.advanceNo, employee: row.employeeName, department: row.department, date: row.requestDate, type: row.advanceType, amount: row.amount, repaid: isIssuedAdvance(row.status) ? row.repaidAmount : 0, outstanding: confirmedAdvanceBalance(row), status: row.status, notes: row.notes || "" }));
 }

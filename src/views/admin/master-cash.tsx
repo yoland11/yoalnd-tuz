@@ -66,6 +66,8 @@ type CashBoxDashboard = {
   outstanding: number;
   overdue: number;
   damageLosses: number;
+  lastPosted?: { id: number; transactionNo: string; transactionDate: string; amount: string } | null;
+  lastClosing?: { reportDate: string; closedByName: string } | null;
   departments: Array<{ department: string; revenue: number; expenses: number; profit: number }>;
   trend: Array<{ month: string; revenue: number; expenses: number }>;
 };
@@ -346,6 +348,66 @@ function addDays(day: string, value: number) {
   return date.toISOString().slice(0, 10);
 }
 
+const cashboxPeriods = [
+  { value: "today", label: "اليوم" },
+  { value: "yesterday", label: "أمس" },
+  { value: "week", label: "هذا الأسبوع" },
+  { value: "month", label: "هذا الشهر" },
+  { value: "previous-month", label: "الشهر السابق" },
+  { value: "year", label: "هذه السنة" },
+] as const;
+
+type CashBoxPeriod = typeof cashboxPeriods[number]["value"];
+
+export function cashboxDateRange(period: CashBoxPeriod, day: string) {
+  const monthStart = `${day.slice(0, 7)}-01`;
+  switch (period) {
+    case "today": return { from: day, to: day };
+    case "yesterday": {
+      const yesterday = addDays(day, -1);
+      return { from: yesterday, to: yesterday };
+    }
+    case "week": {
+      const weekday = new Date(`${day}T00:00:00.000Z`).getUTCDay();
+      return { from: addDays(day, -((weekday + 1) % 7)), to: day };
+    }
+    case "month": return { from: monthStart, to: day };
+    case "previous-month": {
+      const previousMonthEnd = addDays(monthStart, -1);
+      return { from: `${previousMonthEnd.slice(0, 7)}-01`, to: previousMonthEnd };
+    }
+    case "year": return { from: `${day.slice(0, 4)}-01-01`, to: day };
+  }
+}
+
+function CashBoxReadError({ message, retry }: { message: string; retry: () => void }) {
+  return (
+    <div role="alert" dir="rtl" className="flex items-center justify-between gap-3 rounded-xl border border-destructive/30 bg-card p-4">
+      <p className="text-sm text-destructive">{message}</p>
+      <Button type="button" size="sm" variant="outline" onClick={retry}>إعادة المحاولة</Button>
+    </div>
+  );
+}
+
+export function CashBoxLedgerTotals({ totals }: { totals: TransactionList["totals"] }) {
+  const indicators = [
+    { label: "الإيرادات المنفّذة", amount: totals.revenue },
+    { label: "المصاريف المنفّذة", amount: totals.expenses },
+    { label: "صافي التشغيل المنفّذ", amount: totals.net },
+    { label: "مبالغ بانتظار الموافقة", amount: totals.pending },
+  ];
+  return (
+    <dl className="grid grid-cols-2 gap-3 rounded-xl border border-border/30 bg-card p-3 sm:grid-cols-4">
+      {indicators.map(({ label, amount }) => (
+        <div key={label}>
+          <dt className="text-xs text-muted-foreground">{label}</dt>
+          <dd className="mt-1 font-semibold text-foreground">{formatCurrency(amount)}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
 function departmentLabel(value: string) {
   return DEPARTMENTS.find((item) => item.value === value)?.label ?? value;
 }
@@ -469,7 +531,20 @@ export default function MasterCashBoxPage({ me }: { me: AdminMe }) {
     const id = Number(params.get("bookingId"));
     return (source === "kosha" || source === "service") && Number.isInteger(id) && id > 0 ? { source, id } : null;
   });
-  const [filters, setFilters] = useState({ from: bookingFilter ? "" : addDays(todayBaghdad(), -30), to: bookingFilter ? "" : todayBaghdad(), status: "", direction: "", department: "", voucherType: "", requestedBy: "", search: "" });
+  const [mcTab, setMcTab] = useState(bookingFilter ? "ledger" : "overview");
+  const [approvalFilter, setApprovalFilter] = useState<ApprovalBucket>("all");
+  const today = todayBaghdad();
+  const [filters, setFilters] = useState(() => ({
+    from: bookingFilter ? "" : addDays(today, -30),
+    to: bookingFilter ? "" : today,
+    period: "" as CashBoxPeriod | "",
+    status: "",
+    direction: "",
+    department: "",
+    voucherType: "",
+    requestedBy: "",
+    search: "",
+  }));
   const isManager = me.role === "admin" || me.role === "manager";
   // Final Main Cash Box approval is reserved for the principal administrator.
   // UI visibility mirrors the server-side rule; the API enforces it too.
@@ -507,6 +582,7 @@ export default function MasterCashBoxPage({ me }: { me: AdminMe }) {
   const pendingApprovals = useQuery({
     queryKey: ["admin", "master-cash", "pending-approvals"],
     queryFn: () => adminFetch<TransactionList>("/admin/master-cash/transactions?status=pending&limit=5000"),
+    enabled: mcTab !== "overview",
     refetchInterval: 15_000,
   });
   const detail = useQuery({
@@ -570,16 +646,14 @@ export default function MasterCashBoxPage({ me }: { me: AdminMe }) {
   });
 
   const rows = transactions.data?.data ?? [];
-  const [mcTab, setMcTab] = useState(bookingFilter ? "ledger" : "overview");
   const canOpenBooking = hasPerm(me, "orders");
   const filteredBooking = rows.flatMap((row) => row.bookings ?? []).find((booking) => booking.source === bookingFilter?.source && booking.id === bookingFilter.id);
   const clearBookingFilter = () => {
     setBookingFilter(null);
-    setFilters((current) => ({ ...current, from: addDays(todayBaghdad(), -30), to: todayBaghdad() }));
+    setFilters((current) => ({ ...current, from: addDays(today, -30), to: today, period: "" }));
     setPage(1);
     window.history.replaceState({}, "", "/admin/finance/master-cash");
   };
-  const [approvalFilter, setApprovalFilter] = useState<ApprovalBucket>("all");
 
   // All pending rows (server-filtered, unpaginated) + the top-filter view.
   const allPending = pendingApprovals.data?.data ?? [];
@@ -604,7 +678,10 @@ export default function MasterCashBoxPage({ me }: { me: AdminMe }) {
     return Array.from(names).sort((a, b) => a.localeCompare(b, "ar"));
   }, [rows, allPending]);
 
-  if (dashboard.isLoading || !dashboard.data) {
+  if (dashboard.isError) {
+    return <CashBoxReadError message="تعذّر تحميل بيانات الصندوق" retry={() => { void dashboard.refetch(); }} />;
+  }
+  if (!dashboard.data) {
     return <div className="space-y-4"><Skeleton className="h-24 rounded-xl" /><Skeleton className="h-64 rounded-xl" /><Skeleton className="h-80 rounded-xl" /></div>;
   }
 
@@ -624,10 +701,8 @@ export default function MasterCashBoxPage({ me }: { me: AdminMe }) {
         { key: "requestedByName", header: "بواسطة", width: 11, priority: "medium" },
         { key: "description", header: "الوصف", width: 15, priority: "low" },
       ];
-      // Export EVERY transaction that matches the current filters (the on-screen
-      // table is paginated to 20), so a requester search prints all of that
-      // person's requests. The grand total comes from the server aggregate over
-      // the full matching set, not just the visible page.
+      // The server aggregate covers all matching rows, so only print it once
+      // the export also contains those rows.
       const exportQuery = new URLSearchParams({
         ...(filters.from ? { from: filters.from } : {}),
         ...(filters.to ? { to: filters.to } : {}),
@@ -643,6 +718,9 @@ export default function MasterCashBoxPage({ me }: { me: AdminMe }) {
       }).toString();
       const full = await adminFetch<TransactionList>(`/admin/master-cash/transactions?${exportQuery}`);
       const exportRows = full.data ?? [];
+      if (full.total > exportRows.length) {
+        throw new Error("الفترة تحتوي على أكثر من ٥٠٠٠ حركة. اختر فترة أقصر لتصدير تقرير كامل.");
+      }
       const grandTotal = full.totals?.sumAmount ?? exportRows.reduce((sum, row) => sum + Number(row.amount || 0), 0);
       const requesterNote = filters.requestedBy.trim() ? `مقدم الطلب: ${filters.requestedBy.trim()} · ` : "";
       await exportReport<FinancialTransaction>({
@@ -653,7 +731,7 @@ export default function MasterCashBoxPage({ me }: { me: AdminMe }) {
           dateRange: { from: filters.from, to: filters.to },
           summary: [
             { label: "عدد الطلبات", value: (full.total ?? exportRows.length).toLocaleString("en-US") },
-            { label: "المجموع الكلي", value: formatCurrency(grandTotal), tone: "positive" },
+            { label: "إجمالي مبالغ الطلبات بكل حالاتها", value: formatCurrency(grandTotal) },
             { label: "إجمالي الإيرادات", value: formatCurrency(full.totals?.revenue ?? 0), tone: "positive" },
             { label: "إجمالي المصاريف", value: formatCurrency(full.totals?.expenses ?? 0), tone: "negative" },
             { label: "بانتظار الموافقة", value: formatCurrency(full.totals?.pending ?? 0) },
@@ -684,20 +762,21 @@ export default function MasterCashBoxPage({ me }: { me: AdminMe }) {
           <Button size="sm" onClick={() => setShowForm((value) => !value)} className="gap-1.5"><Plus className="h-4 w-4" /> طلب مالي</Button>
           <Button size="sm" variant="outline" onClick={() => window.print()} className="gap-1.5"><Printer className="h-4 w-4" /> طباعة</Button>
           <Button size="sm" variant="outline" disabled={exporting} onClick={() => void exportPdf()} className="gap-1.5">{exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileDown className="h-4 w-4" />} PDF</Button>
-          <Button size="sm" variant="outline" onClick={() => downloadCsv(rows)} className="gap-1.5"><FileSpreadsheet className="h-4 w-4" /> Excel</Button>
-          {isManager && <Button size="icon" variant="outline" title="إعادة احتساب الصندوق" disabled={recalculate.isPending} onClick={() => recalculate.mutate()}>{recalculate.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}</Button>}
+          <Button size="sm" variant="outline" disabled={transactions.isError || transactions.isLoading} onClick={() => downloadCsv(rows)} className="gap-1.5"><FileSpreadsheet className="h-4 w-4" /> Excel</Button>
+          {canApprove && <Button size="icon" variant="outline" title="إعادة احتساب الصندوق" disabled={recalculate.isPending} onClick={() => recalculate.mutate()}>{recalculate.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}</Button>}
         </div>
       </div>
 
       {showForm && <div className="rounded-xl border border-primary/25 bg-card p-4 print:hidden"><div className="mb-4 flex items-center justify-between"><div><h2 className="font-semibold text-foreground">طلب حركة مالية جديدة</h2><p className="text-xs text-muted-foreground">لن يتغير الرصيد قبل موافقة المدير.</p></div><Button size="icon" variant="ghost" onClick={() => setShowForm(false)}><X className="h-4 w-4" /></Button></div><TransactionForm onSaved={() => { invalidate(); setShowForm(false); }} /></div>}
 
       <div className="overflow-hidden rounded-xl border border-border/30 bg-card">
-        <div className="grid sm:grid-cols-3 lg:grid-cols-6">
+        <div className="grid sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7">
+          <Stat label="الرصيد الافتتاحي" value={formatCurrency(data.cashBox.openingBalance)} icon={Landmark} />
           <Stat label="الرصيد الحالي" value={formatCurrency(data.cashBox.currentBalance)} icon={Wallet} />
           <Stat label="الرصيد المتاح" value={formatCurrency(data.cashBox.availableBalance)} icon={CircleDollarSign} />
           <Stat label="إجمالي الإيرادات" value={formatCurrency(data.cashBox.totalRevenue)} icon={ArrowUpRight} tone="text-status-success" />
           <Stat label="إجمالي المصاريف" value={formatCurrency(data.cashBox.totalExpenses)} icon={ArrowDownLeft} tone="text-destructive" />
-          <Stat label="صافي الربح" value={formatCurrency(data.cashBox.netProfit)} icon={Landmark} tone={data.cashBox.netProfit >= 0 ? "text-primary" : "text-destructive"} />
+          <Stat label="صافي الحركة التشغيلية" value={formatCurrency(data.cashBox.netProfit)} icon={Landmark} tone={data.cashBox.netProfit >= 0 ? "text-primary" : "text-destructive"} />
           <Stat label="بانتظار الموافقة" value={`${data.pending.count.toLocaleString("ar-IQ-u-nu-latn")} · ${formatCurrency(data.pending.amount)}`} icon={ShieldCheck} tone="text-status-warning" onClick={() => setMcTab("approvals")} />
         </div>
       </div>
@@ -712,6 +791,24 @@ export default function MasterCashBoxPage({ me }: { me: AdminMe }) {
       <Tabs dir="rtl" value={mcTab} onValueChange={setMcTab} className="space-y-4">
         <TabsList className="print:hidden"><TabsTrigger value="overview">الملخص</TabsTrigger><TabsTrigger value="ledger">دفتر الحركات</TabsTrigger><TabsTrigger value="approvals">الموافقات ({(pendingApprovals.data?.total ?? data.pending.count).toLocaleString("ar-IQ-u-nu-latn")})</TabsTrigger></TabsList>
         <TabsContent value="overview" className="space-y-4">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="rounded-xl border border-border/30 bg-card p-4">
+              <h2 className="text-sm text-muted-foreground">آخر حركة مالية منفّذة</h2>
+              {data.lastPosted ? (
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold">{formatCurrency(Number(data.lastPosted.amount))}</span>
+                  <Button variant="outline" size="sm" onClick={() => setSelectedId(data.lastPosted!.id)}>{data.lastPosted.transactionNo}</Button>
+                  <span className="text-xs text-muted-foreground">{data.lastPosted.transactionDate}</span>
+                </div>
+              ) : <p className="mt-2 text-sm">لا توجد حركات منفّذة</p>}
+            </div>
+            <div className="rounded-xl border border-border/30 bg-card p-4">
+              <h2 className="text-sm text-muted-foreground">آخر إغلاق للصندوق</h2>
+              {data.lastClosing ? (
+                <p className="mt-2 text-sm font-semibold">{data.lastClosing.reportDate}{data.lastClosing.closedByName ? ` · ${data.lastClosing.closedByName}` : ""}</p>
+              ) : <p className="mt-2 text-sm">لا يوجد إغلاق مسجّل</p>}
+            </div>
+          </div>
           <div className="grid gap-4 xl:grid-cols-[1.35fr_1fr]">
             <div className="rounded-xl border border-border/30 bg-card p-4"><h2 className="mb-4 font-semibold text-foreground">اتجاه الإيرادات والمصاريف</h2>{data.trend.length === 0 ? <EmptyState message="لا توجد حركات منفذة لعرض الاتجاه" /> : <div className="h-72" dir="ltr"><ResponsiveContainer width="100%" height="100%"><BarChart data={data.trend}><CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" /><XAxis dataKey="month" tick={{ fill: "hsl(var(--muted-foreground))", fontSize: 11 }} /><YAxis tick={{ fill: "hsl(var(--muted-foreground))", fontSize: 11 }} tickFormatter={(value) => formatMoney(Number(value))} /><Tooltip contentStyle={{ background: "hsl(var(--card))", border: "1px solid hsl(var(--border))", borderRadius: 8 }} formatter={(value) => formatCurrency(Number(value))} /><Legend /><Bar dataKey="revenue" name="الإيرادات" fill="hsl(var(--primary))" radius={[4, 4, 0, 0]} /><Bar dataKey="expenses" name="المصاريف" fill="hsl(var(--destructive))" radius={[4, 4, 0, 0]} /></BarChart></ResponsiveContainer></div>}</div>
             <div className="rounded-xl border border-border/30 bg-card p-4"><h2 className="mb-4 font-semibold text-foreground">ربحية الأقسام هذا الشهر</h2>{data.departments.length === 0 ? <EmptyState message="لا توجد حركات منفذة حسب الأقسام" /> : <div className="space-y-2">{data.departments.map((row) => <div key={row.department} className="grid grid-cols-[1fr_auto] items-center gap-3 rounded-lg bg-background/55 px-3 py-2.5"><div className="min-w-0"><p className="truncate text-sm font-medium text-foreground">{departmentLabel(row.department)}</p><p className="mt-0.5 text-xs text-muted-foreground">إيراد {formatCurrency(row.revenue)} · مصروف {formatCurrency(row.expenses)}</p></div><p className={`text-sm font-bold ${row.profit >= 0 ? "text-primary" : "text-destructive"}`}>{formatCurrency(row.profit)}</p></div>)}</div>}</div>
@@ -719,15 +816,31 @@ export default function MasterCashBoxPage({ me }: { me: AdminMe }) {
         </TabsContent>
 
         <TabsContent value="ledger" className="space-y-3">
-          <div className="flex flex-wrap items-end gap-2 rounded-xl border border-border/30 bg-card p-3 print:hidden"><Filter className="mb-2 h-4 w-4 text-muted-foreground" /><DateField type="date" value={filters.from} onChange={(event) => { setFilters({ ...filters, from: event.target.value }); setPage(1); }} className={`${inputClass} w-auto`} /><DateField type="date" value={filters.to} onChange={(event) => { setFilters({ ...filters, to: event.target.value }); setPage(1); }} className={`${inputClass} w-auto`} /><select value={filters.status} onChange={(event) => { setFilters({ ...filters, status: event.target.value }); setPage(1); }} className={`${inputClass} w-auto`}><option value="">كل الحالات</option>{Object.entries(STATUS_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select><select value={filters.voucherType} onChange={(event) => { setFilters({ ...filters, voucherType: event.target.value }); setPage(1); }} className={`${inputClass} w-auto`}><option value="">كل السندات</option>{VOUCHER_TYPES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select><select value={filters.department} onChange={(event) => { setFilters({ ...filters, department: event.target.value }); setPage(1); }} className={`${inputClass} w-auto`}><option value="">كل الأقسام</option>{DEPARTMENTS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select><label className="relative min-w-44"><UserRound className="pointer-events-none absolute right-3 top-3 h-4 w-4 text-muted-foreground" /><input value={filters.requestedBy} onChange={(event) => { setFilters({ ...filters, requestedBy: event.target.value }); setPage(1); }} list="mc-requester-names" placeholder="مقدم الطلب" className={`${inputClass} pr-9`} /><datalist id="mc-requester-names">{requesterNames.map((name) => <option key={name} value={name} />)}</datalist></label><label className="relative min-w-48 flex-1"><Search className="pointer-events-none absolute right-3 top-3 h-4 w-4 text-muted-foreground" /><input value={filters.search} onChange={(event) => { setFilters({ ...filters, search: event.target.value }); setPage(1); }} placeholder="رقم السند أو المرجع أو العميل أو مقدم الطلب" className={`${inputClass} pr-9`} /></label></div>
-          {bookingFilter && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/5 px-4 py-3"><p className="text-sm text-foreground">حركات الحجز <span dir="ltr" className="font-bold text-primary">{filteredBooking?.label ?? `#${bookingFilter.id}`}</span> — عدد الحركات: <span className="font-bold">{(transactions.data?.total ?? 0).toLocaleString("ar-IQ-u-nu-latn")}</span></p><div className="flex flex-wrap gap-2 print:hidden">{canOpenBooking && <Button type="button" variant="outline" size="sm" asChild><a href={bookingHref({ ...bookingFilter, label: "" })}><ExternalLink className="h-3.5 w-3.5" /> فتح الحجز</a></Button>}<Button type="button" variant="ghost" size="sm" onClick={clearBookingFilter}>عرض كل الحركات</Button></div></div>}
-          {filters.requestedBy.trim() !== "" && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/5 px-4 py-3"><p className="text-sm text-foreground">طلبات <span className="font-bold text-primary">{filters.requestedBy}</span> — عدد الطلبات: <span className="font-bold">{(transactions.data?.total ?? 0).toLocaleString("ar-IQ-u-nu-latn")}</span></p><p className="text-sm text-foreground">المجموع الكلي: <span className="font-bold text-primary">{formatCurrency(transactions.data?.totals.sumAmount ?? 0)}</span></p></div>}
-          <TransactionTable rows={rows} loading={transactions.isLoading} isManager={canApprove} onOpen={setSelectedId} onApprove={(id) => approve.mutate(id)} onReject={(id) => { const reason = window.prompt("سبب رفض المعاملة"); if (reason) reject.mutate({ id, reason }); }} onRequestModification={requestModification} busy={approve.isPending || reject.isPending} />
-          {(transactions.data?.total ?? 0) > 20 && <div className="flex items-center justify-between print:hidden"><Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>السابق</Button><span className="text-xs text-muted-foreground">صفحة {page.toLocaleString("ar-IQ-u-nu-latn")} من {Math.ceil((transactions.data?.total ?? 0) / 20).toLocaleString("ar-IQ-u-nu-latn")}</span><Button variant="outline" size="sm" disabled={page * 20 >= (transactions.data?.total ?? 0)} onClick={() => setPage((value) => value + 1)}>التالي</Button></div>}
+          <label className="flex flex-wrap items-center gap-2 text-sm print:hidden">
+            الفترة
+            <select value={filters.period} className={`${inputClass} w-auto`} onChange={(event) => {
+              const period = cashboxPeriods.find(({ value }) => value === event.target.value);
+              if (!period) return;
+              const range = cashboxDateRange(period.value, today);
+              setFilters((current) => ({ ...current, ...range, period: period.value }));
+              setPage(1);
+            }}>
+              <option value="" disabled>فترة مخصصة</option>
+              {cashboxPeriods.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          </label>
+          <div className="flex flex-wrap items-end gap-2 rounded-xl border border-border/30 bg-card p-3 print:hidden"><Filter className="mb-2 h-4 w-4 text-muted-foreground" /><DateField type="date" aria-label="من تاريخ" value={filters.from} onChange={(event) => { const value = event.target.value; setFilters((current) => ({ ...current, from: value, period: "" })); setPage(1); }} className={`${inputClass} w-auto`} /><DateField type="date" aria-label="إلى تاريخ" value={filters.to} onChange={(event) => { const value = event.target.value; setFilters((current) => ({ ...current, to: value, period: "" })); setPage(1); }} className={`${inputClass} w-auto`} /><select value={filters.status} onChange={(event) => { setFilters({ ...filters, status: event.target.value }); setPage(1); }} className={`${inputClass} w-auto`}><option value="">كل الحالات</option>{Object.entries(STATUS_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select><select value={filters.voucherType} onChange={(event) => { setFilters({ ...filters, voucherType: event.target.value }); setPage(1); }} className={`${inputClass} w-auto`}><option value="">كل السندات</option>{VOUCHER_TYPES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select><select value={filters.department} onChange={(event) => { setFilters({ ...filters, department: event.target.value }); setPage(1); }} className={`${inputClass} w-auto`}><option value="">كل الأقسام</option>{DEPARTMENTS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select><label className="relative min-w-44"><UserRound className="pointer-events-none absolute right-3 top-3 h-4 w-4 text-muted-foreground" /><input value={filters.requestedBy} onChange={(event) => { setFilters({ ...filters, requestedBy: event.target.value }); setPage(1); }} list="mc-requester-names" placeholder="مقدم الطلب" className={`${inputClass} pr-9`} /><datalist id="mc-requester-names">{requesterNames.map((name) => <option key={name} value={name} />)}</datalist></label><label className="relative min-w-48 flex-1"><Search className="pointer-events-none absolute right-3 top-3 h-4 w-4 text-muted-foreground" /><input value={filters.search} onChange={(event) => { setFilters({ ...filters, search: event.target.value }); setPage(1); }} placeholder="رقم السند أو المرجع أو العميل أو مقدم الطلب" className={`${inputClass} pr-9`} /></label></div>
+          {bookingFilter && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/5 px-4 py-3"><p className="text-sm text-foreground">حركات الحجز <span dir="ltr" className="font-bold text-primary">{filteredBooking?.label ?? `#${bookingFilter.id}`}</span> {transactions.isSuccess && <> — عدد الحركات: <span className="font-bold">{transactions.data.total.toLocaleString("ar-IQ-u-nu-latn")}</span></>}</p><div className="flex flex-wrap gap-2 print:hidden">{canOpenBooking && <Button type="button" variant="outline" size="sm" asChild><a href={bookingHref({ ...bookingFilter, label: "" })}><ExternalLink className="h-3.5 w-3.5" /> فتح الحجز</a></Button>}<Button type="button" variant="ghost" size="sm" onClick={clearBookingFilter}>عرض كل الحركات</Button></div></div>}
+          {transactions.isSuccess && filters.requestedBy.trim() !== "" && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/5 px-4 py-3"><p className="text-sm text-foreground">طلبات <span className="font-bold text-primary">{filters.requestedBy}</span> — عدد الطلبات: <span className="font-bold">{(transactions.data?.total ?? 0).toLocaleString("ar-IQ-u-nu-latn")}</span></p><p className="text-sm text-foreground">إجمالي مبالغ الطلبات بكل حالاتها: <span className="font-bold text-primary">{formatCurrency(transactions.data?.totals.sumAmount ?? 0)}</span></p></div>}
+          {transactions.isSuccess && <CashBoxLedgerTotals totals={transactions.data.totals} />}
+          {transactions.isError
+            ? <CashBoxReadError message="تعذّر تحميل دفتر الحركات" retry={() => { void transactions.refetch(); }} />
+            : <TransactionTable rows={rows} loading={transactions.isLoading} isManager={canApprove} onOpen={setSelectedId} onApprove={(id) => approve.mutate(id)} onReject={(id) => { const reason = window.prompt("سبب رفض المعاملة"); if (reason) reject.mutate({ id, reason }); }} onRequestModification={requestModification} busy={approve.isPending || reject.isPending} />}
+          {transactions.isSuccess && transactions.data.total > 20 && <div className="flex items-center justify-between print:hidden"><Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>السابق</Button><span className="text-xs text-muted-foreground">صفحة {page.toLocaleString("ar-IQ-u-nu-latn")} من {Math.ceil((transactions.data?.total ?? 0) / 20).toLocaleString("ar-IQ-u-nu-latn")}</span><Button variant="outline" size="sm" disabled={page * 20 >= (transactions.data?.total ?? 0)} onClick={() => setPage((value) => value + 1)}>التالي</Button></div>}
         </TabsContent>
 
         <TabsContent value="approvals">
-          <ApprovalsPanel
+          {pendingApprovals.isError ? <CashBoxReadError message="تعذّر تحميل طلبات الموافقة" retry={() => { void pendingApprovals.refetch(); }} /> : <ApprovalsPanel
             rows={filteredApprovals}
             counts={approvalCounts}
             total={pendingTotal}
@@ -740,7 +853,7 @@ export default function MasterCashBoxPage({ me }: { me: AdminMe }) {
             onApprove={(id) => approve.mutate(id)}
             onReject={(id) => { const reason = window.prompt("سبب رفض المعاملة"); if (reason) reject.mutate({ id, reason }); }}
             onRequestModification={requestModification}
-          />
+          />}
         </TabsContent>
       </Tabs>
 
@@ -753,7 +866,7 @@ export default function MasterCashBoxPage({ me }: { me: AdminMe }) {
 }
 
 function TransactionTable({ rows, loading, isManager, onOpen, onApprove, onReject, onRequestModification, busy, emptyMessage = "لا توجد حركات ضمن الفلاتر" }: { rows: FinancialTransaction[]; loading: boolean; isManager: boolean; onOpen: (id: number) => void; onApprove: (id: number) => void; onReject: (id: number) => void; onRequestModification: (id: number) => void; busy: boolean; emptyMessage?: string }) {
-  return <div className="overflow-x-auto rounded-xl border border-border/30 bg-card">{loading ? <div className="p-5"><Skeleton className="h-56 rounded-xl" /></div> : rows.length === 0 ? <EmptyState message={emptyMessage} /> : <table className="w-full min-w-[920px] text-sm"><thead><tr className="border-b border-border/30 text-xs text-muted-foreground">{["رقم الحركة", "التاريخ", "القسم", "البيان", "الاتجاه والتصنيف", "المبلغ", "الحالة", "بواسطة", "إجراء"].map((label) => <th key={label} className="px-3 py-3 text-center font-medium">{label}</th>)}</tr></thead><tbody>{rows.map((row) => { const movement = movementDisplay(row); return <tr key={row.id} className="border-b border-border/15 transition-colors hover:bg-primary/[0.025]"><td className="px-3 py-3 text-center font-mono text-xs text-primary"><Button variant="ghost" onClick={() => onOpen(row.id)} className="hover:underline">{row.transactionNo}</Button></td><td className="px-3 py-3 text-center text-muted-foreground">{row.transactionDate}</td><td className="px-3 py-3 text-center">{departmentLabel(row.department)}</td><td className="max-w-56 px-3 py-3"><p className="truncate text-foreground" title={row.description}>{row.description || row.transactionType}</p><p className="text-xs text-muted-foreground">{row.transactionType}</p><BookingChips bookings={row.bookings} /></td><td className={`px-3 py-3 text-center font-medium ${movement.isLiability ? "text-primary" : row.direction === "revenue" ? "text-status-success" : "text-destructive"}`}><span className="block">{movement.direction}</span><span className="block text-xs font-normal text-muted-foreground">{movement.classification}</span></td><td className="px-3 py-3 text-center font-bold text-foreground">{formatCurrency(row.amount)}</td><td className="px-3 py-3 text-center"><span className={`inline-flex rounded-full px-2 py-1 text-[11px] ${STATUS_CLASSES[row.approvalStatus] ?? "bg-muted text-muted-foreground"}`}>{STATUS_LABELS[row.approvalStatus] ?? row.approvalStatus}</span></td><td className="px-3 py-3 text-center text-xs text-muted-foreground">{row.requestedByName || "النظام"}</td><td className="px-3 py-3"><div className="flex justify-center gap-1"><Button size="sm" variant="outline" onClick={() => onOpen(row.id)}><History className="h-3.5 w-3.5" /></Button>{isManager && row.approvalStatus === "pending" && <><Button size="sm" disabled={busy} onClick={() => onApprove(row.id)} className="gap-1"><Check className="h-3.5 w-3.5" /> اعتماد</Button><Button size="sm" variant="outline" disabled={busy} onClick={() => onRequestModification(row.id)} className="gap-1"><Pencil className="h-3.5 w-3.5" /> طلب تعديل</Button><Button size="sm" variant="outline" disabled={busy} onClick={() => onReject(row.id)} className="text-destructive hover:text-destructive"><X className="h-3.5 w-3.5" /></Button></>}</div></td></tr>; })}</tbody><TableTotalsFooter rows={rows} labelColSpan={4} cells={[{ key: "direction", label: "التشغيلي المنفذ فقط", value: () => 0, format: (_, entries) => { const totals=financialTransactionTotals(entries,(entry)=>movementDisplay(entry).isLiability); return totals.complete ? <span className="text-xs"><span className="text-status-success">إيراد {formatFinancialTotal(totals.revenue)}</span><span className="mx-2 text-muted-foreground">/</span><span className="text-destructive">مصروف {formatFinancialTotal(totals.expenses)}</span></span> : <span className="text-destructive">{totals.reason}</span>; } }, { key: "amount", label: "صافي التدفق النقدي المنفذ", value: () => 0, format: (_, entries) => { const totals=financialTransactionTotals(entries,(entry)=>movementDisplay(entry).isLiability); return totals.complete ? formatFinancialTotal(totals.cash) : <span className="text-destructive">{totals.reason}</span>; } }, { key: "status", label: "" }, { key: "requestedBy", label: "" }, { key: "actions", label: "" }]} /></table>}</div>;
+  return <div className="overflow-x-auto rounded-xl border border-border/30 bg-card">{loading ? <div className="p-5"><Skeleton className="h-56 rounded-xl" /></div> : rows.length === 0 ? <EmptyState message={emptyMessage} /> : <table className="w-full min-w-[920px] text-sm"><thead><tr className="border-b border-border/30 text-xs text-muted-foreground">{["رقم الحركة", "التاريخ", "القسم", "البيان", "الاتجاه والتصنيف", "المبلغ", "الحالة", "بواسطة", "إجراء"].map((label) => <th key={label} className="px-3 py-3 text-center font-medium">{label}</th>)}</tr></thead><tbody>{rows.map((row) => { const movement = movementDisplay(row); return <tr key={row.id} className="border-b border-border/15 transition-colors hover:bg-primary/[0.025]"><td className="px-3 py-3 text-center font-mono text-xs text-primary"><Button variant="ghost" onClick={() => onOpen(row.id)} className="hover:underline">{row.transactionNo}</Button></td><td className="px-3 py-3 text-center text-muted-foreground">{row.transactionDate}</td><td className="px-3 py-3 text-center">{departmentLabel(row.department)}</td><td className="max-w-56 px-3 py-3"><p className="truncate text-foreground" title={row.description}>{row.description || row.transactionType}</p><p className="text-xs text-muted-foreground">{row.transactionType}</p><BookingChips bookings={row.bookings} /></td><td className={`px-3 py-3 text-center font-medium ${movement.isLiability ? "text-primary" : row.direction === "revenue" ? "text-status-success" : "text-destructive"}`}><span className="block">{movement.direction}</span><span className="block text-xs font-normal text-muted-foreground">{movement.classification}</span></td><td className="px-3 py-3 text-center font-bold text-foreground">{formatCurrency(row.amount)}</td><td className="px-3 py-3 text-center"><span className={`inline-flex rounded-full px-2 py-1 text-[11px] ${STATUS_CLASSES[row.approvalStatus] ?? "bg-muted text-muted-foreground"}`}>{STATUS_LABELS[row.approvalStatus] ?? row.approvalStatus}</span></td><td className="px-3 py-3 text-center text-xs text-muted-foreground">{row.requestedByName || "النظام"}</td><td className="px-3 py-3"><div className="flex justify-center gap-1"><Button size="sm" variant="outline" onClick={() => onOpen(row.id)}><History className="h-3.5 w-3.5" /></Button>{isManager && row.approvalStatus === "pending" && <><Button size="sm" disabled={busy} onClick={() => onApprove(row.id)} className="gap-1"><Check className="h-3.5 w-3.5" /> اعتماد</Button><Button size="sm" variant="outline" disabled={busy} onClick={() => onRequestModification(row.id)} className="gap-1"><Pencil className="h-3.5 w-3.5" /> طلب تعديل</Button><Button size="sm" variant="outline" disabled={busy} onClick={() => onReject(row.id)} className="text-destructive hover:text-destructive"><X className="h-3.5 w-3.5" /></Button></>}</div></td></tr>; })}</tbody><TableTotalsFooter rows={rows} labelColSpan={4} cells={[{ key: "direction", label: "التشغيلي المنفذ في الصفحة", value: () => 0, format: (_, entries) => { const totals=financialTransactionTotals(entries,(entry)=>movementDisplay(entry).isLiability); return totals.complete ? <span className="text-xs"><span className="text-status-success">إيراد {formatFinancialTotal(totals.revenue)}</span><span className="mx-2 text-muted-foreground">/</span><span className="text-destructive">مصروف {formatFinancialTotal(totals.expenses)}</span></span> : <span className="text-destructive">{totals.reason}</span>; } }, { key: "amount", label: "صافي التدفق النقدي المنفذ في الصفحة", value: () => 0, format: (_, entries) => { const totals=financialTransactionTotals(entries,(entry)=>movementDisplay(entry).isLiability); return totals.complete ? formatFinancialTotal(totals.cash) : <span className="text-destructive">{totals.reason}</span>; } }, { key: "status", label: "" }, { key: "requestedBy", label: "" }, { key: "actions", label: "" }]} /></table>}</div>;
 }
 
 /**

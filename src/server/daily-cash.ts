@@ -1,6 +1,7 @@
 import { and, desc, eq, gte, lte, sql } from "drizzle-orm";
 import { z } from "zod/v4";
 import {
+  adminActivityLogsTable,
   dailyCashReconciliationsTable,
   dailyCashReportsTable,
   db,
@@ -12,9 +13,12 @@ import { equipmentRentalOperatingPredicate, equipmentRentalCashPredicate } from 
 export type DailyCashActor = {
   id: number | null;
   name: string;
-  /** المدير/الأدمن يستطيع تعديل/إعادة فتح الأيام المقفلة */
+  /** المدير/الأدمن مخوّلان بإعادة فتح اليوم واعتماد الفرق. */
   canOverride?: boolean;
 };
+
+type DailyCashTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+type DailyCashReader = Pick<typeof db, "execute" | "query">;
 
 export type DailyCashReportStatus = "open" | "closed";
 export type DailyCashApprovalStatus = "none" | "pending" | "approved";
@@ -82,6 +86,10 @@ export const upsertDailyCashReconciliationSchema = z.object({
   notes: z.string().trim().max(1000).optional().nullable(),
 });
 
+export const reopenDailyCashReasonSchema = z.string().trim()
+  .min(3, "سبب إعادة فتح اليوم مطلوب")
+  .max(500, "سبب إعادة الفتح يجب ألا يتجاوز ٥٠٠ حرف");
+
 let dailyCashTablesReady: Promise<void> | null = null;
 
 export async function ensureDailyCashTables() {
@@ -147,15 +155,19 @@ function money(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
+function cashClosingBalance(openingBalance: number, totalSales: number, totalExpenses: number, rentalDepositsNet = 0) {
+  return money(openingBalance + totalSales - totalExpenses + rentalDepositsNet);
+}
+
 function reconciliationStatus(difference: number): DailyCashStatus {
   if (Math.abs(difference) < 0.005) return "balanced";
   return difference > 0 ? "surplus" : "shortage";
 }
 
-async function aggregateDailyCash(from: string, to: string) {
+async function aggregateDailyCash(from: string, to: string, reader: DailyCashReader = db) {
   await ensureMasterCashBoxTables();
-  const [invoiceRows, productOrderRows, serviceOrderRows, otherRevenueRows, expenseRows, rentalDepositRows] = await Promise.all([
-    db.execute(sql`
+  const queries = [
+    sql`
       SELECT day, COALESCE(SUM(total),0)::float AS total, COALESCE(SUM(count),0)::int AS count FROM (
         SELECT date::text AS day, COALESCE(SUM(total::numeric),0) AS total, COUNT(*)::int AS count
         FROM sales_invoices invoice
@@ -170,8 +182,8 @@ async function aggregateDailyCash(from: string, to: string) {
         WHERE approval_status='executed' AND source_type='sales_invoice' AND transaction_date >= ${from} AND transaction_date <= ${to}
         GROUP BY transaction_date
       ) rows GROUP BY day
-    `),
-    db.execute(sql`
+    `,
+    sql`
       SELECT day, COALESCE(SUM(total),0)::float AS total, COALESCE(SUM(count),0)::int AS count FROM (
         SELECT DATE(created_at)::text AS day, COALESCE(SUM(total::numeric - COALESCE(delivery_fee::numeric,0)),0) AS total, COUNT(*)::int AS count
         FROM orders order_row
@@ -187,8 +199,8 @@ async function aggregateDailyCash(from: string, to: string) {
         WHERE approval_status='executed' AND source_type='order' AND transaction_date >= ${from} AND transaction_date <= ${to}
         GROUP BY transaction_date
       ) rows GROUP BY day
-    `),
-    db.execute(sql`
+    `,
+    sql`
       SELECT day, COALESCE(SUM(total),0)::float AS total, COALESCE(SUM(count),0)::int AS count FROM (
         SELECT DATE(created_at)::text AS day, COALESCE(SUM(total_amount::numeric),0) AS total, COUNT(*)::int AS count
         FROM service_orders service_row
@@ -204,8 +216,8 @@ async function aggregateDailyCash(from: string, to: string) {
         WHERE approval_status='executed' AND source_type IN ('service_order','kosha_booking') AND transaction_date >= ${from} AND transaction_date <= ${to}
         GROUP BY transaction_date
       ) rows GROUP BY day
-    `),
-    db.execute(sql`
+    `,
+    sql`
       SELECT transaction_date::text AS day,
         COALESCE(SUM(CASE WHEN direction='revenue' AND NOT (CASE WHEN transaction_type='er_rent_refund' THEN true WHEN transaction_type='er_rent_refund_reversal' THEN false ELSE transaction_type LIKE '%_reversal' END) THEN amount::numeric WHEN direction='expense' AND (CASE WHEN transaction_type='er_rent_refund' THEN true WHEN transaction_type='er_rent_refund_reversal' THEN false ELSE transaction_type LIKE '%_reversal' END) THEN -amount::numeric ELSE 0 END),0)::float AS total
       FROM financial_transactions
@@ -217,8 +229,8 @@ async function aggregateDailyCash(from: string, to: string) {
         AND ${equipmentRentalOperatingPredicate({sourceType:sql`source_type`,transactionType:sql`transaction_type`})}
         AND transaction_date >= ${from} AND transaction_date <= ${to}
       GROUP BY transaction_date
-    `),
-    db.execute(sql`
+    `,
+    sql`
       SELECT day, COALESCE(SUM(total),0)::float AS total FROM (
         SELECT date::text AS day, COALESCE(SUM(amount::numeric),0) AS total
         FROM expenses
@@ -237,13 +249,20 @@ async function aggregateDailyCash(from: string, to: string) {
           AND transaction_date >= ${from} AND transaction_date <= ${to}
         GROUP BY transaction_date
       ) rows GROUP BY day
-    `),
-    db.execute(sql`SELECT transaction_date::text AS day,
+    `,
+    sql`SELECT transaction_date::text AS day,
       coalesce(sum(CASE WHEN direction='revenue' THEN amount::numeric ELSE -amount::numeric END),0)::float AS total
       FROM financial_transactions WHERE approval_status='executed' AND source_type='equipment_rental_deposit'
         AND ${equipmentRentalCashPredicate({sourceType:sql`source_type`,transactionType:sql`transaction_type`})}
-        AND transaction_date >= ${from} AND transaction_date <= ${to} GROUP BY transaction_date`),
-  ]);
+        AND transaction_date >= ${from} AND transaction_date <= ${to} GROUP BY transaction_date`,
+  ];
+  const results: Awaited<ReturnType<DailyCashReader["execute"]>>[] = [];
+  if (reader === db) {
+    results.push(...await Promise.all(queries.map((query) => reader.execute(query))));
+  } else {
+    for (const query of queries) results.push(await reader.execute(query));
+  }
+  const [invoiceRows, productOrderRows, serviceOrderRows, otherRevenueRows, expenseRows, rentalDepositRows] = results;
 
   const map = new Map<string, {
     rentalDepositsNet: number;
@@ -309,11 +328,18 @@ function buildCashRow(
   const productOrderSales = money(day?.productOrderSales ?? 0);
   const serviceOrderSales = money(day?.serviceOrderSales ?? 0);
   const otherRevenue = money(day?.otherRevenue ?? 0);
-  const totalSales = money(invoiceSales + productOrderSales + serviceOrderSales + otherRevenue);
-  const totalExpenses = money(day?.totalExpenses ?? 0);
+  const closed = report?.status === "closed";
+  const totalSales = closed ? toNumber(report.totalSales) : money(invoiceSales + productOrderSales + serviceOrderSales + otherRevenue);
+  const totalExpenses = closed ? toNumber(report.totalExpenses) : money(day?.totalExpenses ?? 0);
   const openingBalance = money(toNumber(report?.openingBalance ?? reconciliation?.openingBalance ?? 0));
-  const rentalDepositsNet = money(day?.rentalDepositsNet ?? 0);
-  const closingBalance = money(openingBalance + totalSales - totalExpenses + rentalDepositsNet);
+  const savedClosingBalance = toNumber(report?.closingBalance);
+  // The stored closing balance captures deposits without a separate snapshot column.
+  const rentalDepositsNet = closed
+    ? cashDifference(savedClosingBalance, cashClosingBalance(openingBalance, totalSales, totalExpenses))
+    : money(day?.rentalDepositsNet ?? 0);
+  const closingBalance = closed
+    ? savedClosingBalance
+    : cashClosingBalance(openingBalance, totalSales, totalExpenses, rentalDepositsNet);
   const actualCashInDrawer = reconciliation ? money(toNumber(reconciliation.actualCashInDrawer)) : null;
   const difference = reconciliation ? money(toNumber(reconciliation.difference)) : null;
   return {
@@ -333,7 +359,7 @@ function buildCashRow(
     updatedAt: report?.updatedAt ? new Date(report.updatedAt).toISOString() : null,
     reconciliationUpdatedAt: reconciliation?.updatedAt ? new Date(reconciliation.updatedAt).toISOString() : null,
     hasManualOpeningBalance: Boolean(report),
-    reportStatus: (report?.status === "closed" ? "closed" : "open"),
+    reportStatus: closed ? "closed" : "open",
     closedByName: String(report?.closedByName ?? ""),
     closedAt: report?.closedAt ? new Date(report.closedAt).toISOString() : null,
     approvalStatus: ((reconciliation?.approvalStatus as DailyCashApprovalStatus) ?? "none"),
@@ -428,142 +454,147 @@ export async function listDailyCashRows(input: unknown) {
   };
 }
 
-export async function getDailyCashRow(reportDate: string) {
-  await ensureDailyCashTables();
-  const parsedDate = dateStringSchema.parse(reportDate);
-  const aggregate = await aggregateDailyCash(parsedDate, parsedDate);
-  const [report, reconciliation] = await Promise.all([
-    db.query.dailyCashReportsTable.findFirst({ where: eq(dailyCashReportsTable.reportDate, parsedDate) }),
-    db.query.dailyCashReconciliationsTable.findFirst({ where: eq(dailyCashReconciliationsTable.reportDate, parsedDate) }),
-  ]);
-  return buildCashRow(parsedDate, aggregate, report, reconciliation);
+async function readDailyCashRow(reportDate: string, reader: DailyCashReader) {
+  const report = await reader.query.dailyCashReportsTable.findFirst({ where: eq(dailyCashReportsTable.reportDate, reportDate) });
+  const reconciliation = await reader.query.dailyCashReconciliationsTable.findFirst({ where: eq(dailyCashReconciliationsTable.reportDate, reportDate) });
+  const aggregate = await aggregateDailyCash(reportDate, reportDate, reader);
+  return buildCashRow(reportDate, aggregate, report, reconciliation);
 }
 
-async function assertDayEditable(reportDate: string, actor: DailyCashActor) {
-  const report = await db.query.dailyCashReportsTable.findFirst({ where: eq(dailyCashReportsTable.reportDate, reportDate) }) as any;
-  if (report?.status === "closed" && !actor.canOverride) {
-    throw new Error("هذا اليوم مقفل ولا يمكن تعديله — يتطلب صلاحية مدير لإعادة الفتح");
+export async function getDailyCashRow(reportDate: string) {
+  await ensureDailyCashTables();
+  return readDailyCashRow(dateStringSchema.parse(reportDate), db);
+}
+
+async function withDailyCashDay<T>(reportDate: string, action: (tx: DailyCashTransaction) => Promise<T>) {
+  await ensureDailyCashTables();
+  await ensureMasterCashBoxTables();
+  return db.transaction(async (tx) => {
+    // The date lock also serializes first writes, when there is no report row to lock.
+    await tx.execute(sql`select pg_advisory_xact_lock(20212001, ${reportDate}::date - date '2000-01-01')`);
+    return action(tx);
+  });
+}
+
+function assertDayEditable(row: DailyCashRow) {
+  if (row.reportStatus === "closed") {
+    throw new Error("هذا اليوم مقفل. أعد فتحه بصلاحية المدير قبل التعديل");
   }
 }
 
 export async function upsertDailyCashReport(input: unknown, actor: DailyCashActor) {
-  await ensureDailyCashTables();
   const parsed = upsertDailyCashReportSchema.parse(input);
-  await assertDayEditable(parsed.reportDate, actor);
-  const aggregate = await aggregateDailyCash(parsed.reportDate, parsed.reportDate);
-  const snapshot = buildCashRow(parsed.reportDate, aggregate, { openingBalance: parsed.openingBalance }, undefined);
-  const notes = parsed.notes?.trim() || null;
-  const now = new Date();
-  await db
-    .insert(dailyCashReportsTable)
-    .values({
-      reportDate: parsed.reportDate,
-      openingBalance: String(snapshot.openingBalance),
-      totalSales: String(snapshot.totalSales),
-      totalExpenses: String(snapshot.totalExpenses),
-      closingBalance: String(snapshot.closingBalance),
-      notes,
-      createdBy: actor.id,
-      createdByName: actor.name,
-      updatedBy: actor.id,
-      updatedByName: actor.name,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .onConflictDoUpdate({
-      target: dailyCashReportsTable.reportDate,
-      set: {
-        openingBalance: String(snapshot.openingBalance),
-        totalSales: String(snapshot.totalSales),
-        totalExpenses: String(snapshot.totalExpenses),
-        closingBalance: String(snapshot.closingBalance),
-        notes,
-        updatedBy: actor.id,
-        updatedByName: actor.name,
-        updatedAt: now,
-      },
-    });
-  return getDailyCashRow(parsed.reportDate);
+  return withDailyCashDay(parsed.reportDate, async (tx) => {
+    const current = await readDailyCashRow(parsed.reportDate, tx);
+    assertDayEditable(current);
+    const openingBalance = money(parsed.openingBalance);
+    const notes = parsed.notes?.trim() || null;
+    const snapshot = await saveDailyCashReport(tx, current, openingBalance, actor, notes);
+    if (current.actualCashInDrawer !== null) {
+      await saveDailyCashReconciliation(tx, current, snapshot, current.actualCashInDrawer, current.reconciliationNotes || null, actor);
+    }
+    return readDailyCashRow(parsed.reportDate, tx);
+  });
 }
 
-export async function upsertDailyCashReconciliation(input: unknown, actor: DailyCashActor) {
-  await ensureDailyCashTables();
-  const parsed = upsertDailyCashReconciliationSchema.parse(input);
-  await assertDayEditable(parsed.reportDate, actor);
-  const current = await getDailyCashRow(parsed.reportDate);
-  const openingBalance = money(parsed.openingBalance ?? current.openingBalance);
-  const expectedCashBalance = money(openingBalance + current.totalSales - current.totalExpenses + current.breakdown.rentalDepositsNet);
-  const actualCashInDrawer = money(parsed.actualCashInDrawer);
-  const difference = money(actualCashInDrawer - expectedCashBalance);
-  const status = reconciliationStatus(difference);
-  const notes = parsed.notes?.trim() || null;
-  const now = new Date();
+function cashDifference(left: number, right: number) {
+  return (Math.round(left * 100) - Math.round(right * 100)) / 100;
+}
 
-  await db
+async function saveDailyCashReport(
+  tx: DailyCashTransaction,
+  current: DailyCashRow,
+  openingBalance: number,
+  actor: DailyCashActor,
+  notes?: string | null,
+) {
+  const now = new Date();
+  const totals = {
+    openingBalance: String(openingBalance),
+    totalSales: String(current.totalSales),
+    totalExpenses: String(current.totalExpenses),
+    closingBalance: String(cashClosingBalance(openingBalance, current.totalSales, current.totalExpenses, current.breakdown.rentalDepositsNet)),
+  };
+  const updates = { ...totals, notes, updatedBy: actor.id, updatedByName: actor.name, updatedAt: now };
+  await tx
     .insert(dailyCashReportsTable)
     .values({
-      reportDate: parsed.reportDate,
-      openingBalance: String(openingBalance),
-      totalSales: String(current.totalSales),
-      totalExpenses: String(current.totalExpenses),
-      closingBalance: String(expectedCashBalance),
+      ...updates,
+      reportDate: current.reportDate,
       createdBy: actor.id,
       createdByName: actor.name,
-      updatedBy: actor.id,
-      updatedByName: actor.name,
       createdAt: now,
-      updatedAt: now,
     })
     .onConflictDoUpdate({
       target: dailyCashReportsTable.reportDate,
-      set: {
-        openingBalance: String(openingBalance),
-        totalSales: String(current.totalSales),
-        totalExpenses: String(current.totalExpenses),
-        closingBalance: String(expectedCashBalance),
-        updatedBy: actor.id,
-        updatedByName: actor.name,
-        updatedAt: now,
-      },
+      set: updates,
     });
+  return totals;
+}
 
-  await db
+async function saveDailyCashReconciliation(
+  tx: DailyCashTransaction,
+  current: DailyCashRow,
+  totals: Awaited<ReturnType<typeof saveDailyCashReport>>,
+  actualCashInDrawer: number,
+  notes: string | null,
+  actor: DailyCashActor,
+) {
+  const { closingBalance, ...movements } = totals;
+  const existing = await tx.query.dailyCashReconciliationsTable.findFirst({
+    where: eq(dailyCashReconciliationsTable.reportDate, current.reportDate),
+  });
+  const difference = cashDifference(actualCashInDrawer, Number(closingBalance));
+  const status = reconciliationStatus(difference);
+  const hasSameCount = existing && Number(existing.actualCashInDrawer) === actualCashInDrawer &&
+    Number(existing.openingBalance) === Number(movements.openingBalance) &&
+    Number(existing.totalSales) === Number(movements.totalSales) &&
+    Number(existing.totalExpenses) === Number(movements.totalExpenses) &&
+    Number(existing.expectedCashBalance) === Number(closingBalance) && (existing.notes || null) === notes;
+  const now = new Date();
+  const updates = {
+    ...movements,
+    expectedCashBalance: closingBalance,
+    actualCashInDrawer: String(actualCashInDrawer),
+    difference: String(difference),
+    status,
+    notes,
+    updatedBy: actor.id,
+    updatedByName: actor.name,
+    updatedAt: now,
+    ...(hasSameCount ? {} : {
+      approvalStatus: status === "balanced" ? "none" : "pending",
+      approvedBy: null,
+      approvedByName: "",
+      approvedAt: null,
+      approvalNote: null,
+    }),
+  };
+  await tx
     .insert(dailyCashReconciliationsTable)
     .values({
-      reportDate: parsed.reportDate,
-      openingBalance: String(openingBalance),
-      totalSales: String(current.totalSales),
-      totalExpenses: String(current.totalExpenses),
-      expectedCashBalance: String(expectedCashBalance),
-      actualCashInDrawer: String(actualCashInDrawer),
-      difference: String(difference),
-      status,
-      notes,
+      ...updates,
+      reportDate: current.reportDate,
       createdBy: actor.id,
       createdByName: actor.name,
-      updatedBy: actor.id,
-      updatedByName: actor.name,
       createdAt: now,
-      updatedAt: now,
     })
     .onConflictDoUpdate({
       target: dailyCashReconciliationsTable.reportDate,
-      set: {
-        openingBalance: String(openingBalance),
-        totalSales: String(current.totalSales),
-        totalExpenses: String(current.totalExpenses),
-        expectedCashBalance: String(expectedCashBalance),
-        actualCashInDrawer: String(actualCashInDrawer),
-        difference: String(difference),
-        status,
-        notes,
-        updatedBy: actor.id,
-        updatedByName: actor.name,
-        updatedAt: now,
-      },
+      set: updates,
     });
+}
 
-  return getDailyCashRow(parsed.reportDate);
+export async function upsertDailyCashReconciliation(input: unknown, actor: DailyCashActor) {
+  const parsed = upsertDailyCashReconciliationSchema.parse(input);
+  return withDailyCashDay(parsed.reportDate, async (tx) => {
+    const current = await readDailyCashRow(parsed.reportDate, tx);
+    assertDayEditable(current);
+    const openingBalance = money(parsed.openingBalance ?? current.openingBalance);
+    const totals = await saveDailyCashReport(tx, current, openingBalance, actor);
+    await saveDailyCashReconciliation(tx, current, totals, money(parsed.actualCashInDrawer), parsed.notes?.trim() || null, actor);
+    return readDailyCashRow(parsed.reportDate, tx);
+  });
 }
 
 export async function getDailyCashDashboardSummary(reportDate = todayBaghdad()) {
@@ -589,38 +620,20 @@ export async function suggestOpeningBalance(reportDate: string): Promise<number>
 
 /** إقفال نهاية اليوم: يثبّت التقرير ويقفله، ويرحّل رصيد الإغلاق لافتتاح الغد ضمنياً. */
 export async function closeDailyCashDay(reportDate: string, actor: DailyCashActor) {
-  await ensureDailyCashTables();
   const parsedDate = dateStringSchema.parse(reportDate);
-  const current = await getDailyCashRow(parsedDate);
-  const openingBalance = current.hasManualOpeningBalance ? current.openingBalance : await suggestOpeningBalance(parsedDate);
-  const closingBalance = money(openingBalance + current.totalSales - current.totalExpenses + current.breakdown.rentalDepositsNet);
-  const now = new Date();
-  await db
-    .insert(dailyCashReportsTable)
-    .values({
-      reportDate: parsedDate,
-      openingBalance: String(openingBalance),
-      totalSales: String(current.totalSales),
-      totalExpenses: String(current.totalExpenses),
-      closingBalance: String(closingBalance),
-      status: "closed",
-      closedBy: actor.id,
-      closedByName: actor.name,
-      closedAt: now,
-      createdBy: actor.id,
-      createdByName: actor.name,
-      updatedBy: actor.id,
-      updatedByName: actor.name,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .onConflictDoUpdate({
-      target: dailyCashReportsTable.reportDate,
-      set: {
-        openingBalance: String(openingBalance),
-        totalSales: String(current.totalSales),
-        totalExpenses: String(current.totalExpenses),
-        closingBalance: String(closingBalance),
+  return withDailyCashDay(parsedDate, async (tx) => {
+    const current = await readDailyCashRow(parsedDate, tx);
+    if (current.reportStatus === "closed") return current;
+    const openingBalance = current.hasManualOpeningBalance
+      ? current.openingBalance
+      : (await readDailyCashRow(addDays(parsedDate, -1), tx)).closingBalance;
+    const snapshot = await saveDailyCashReport(tx, current, openingBalance, actor);
+    if (current.actualCashInDrawer !== null && current.difference !== cashDifference(current.actualCashInDrawer, Number(snapshot.closingBalance))) {
+      throw new Error("تغيّر الرصيد المتوقع. احفظ جرد النقد من جديد قبل إغلاق اليوم");
+    }
+    const now = new Date();
+    await tx.update(dailyCashReportsTable)
+      .set({
         status: "closed",
         closedBy: actor.id,
         closedByName: actor.name,
@@ -628,46 +641,69 @@ export async function closeDailyCashDay(reportDate: string, actor: DailyCashActo
         updatedBy: actor.id,
         updatedByName: actor.name,
         updatedAt: now,
-      },
-    });
-  return getDailyCashRow(parsedDate);
+      })
+      .where(eq(dailyCashReportsTable.reportDate, parsedDate));
+    return readDailyCashRow(parsedDate, tx);
+  });
 }
 
 /** إعادة فتح يوم مقفل (تتطلب صلاحية مدير). */
-export async function reopenDailyCashDay(reportDate: string, actor: DailyCashActor) {
-  await ensureDailyCashTables();
+export async function reopenDailyCashDay(
+  reportDate: string,
+  actor: DailyCashActor,
+  reason: string,
+  requestContext?: { ipAddress?: string | null; userAgent?: string | null },
+) {
   if (!actor.canOverride) throw new Error("إعادة فتح اليوم تتطلب صلاحية مدير");
   const parsedDate = dateStringSchema.parse(reportDate);
-  const now = new Date();
-  await db
-    .update(dailyCashReportsTable)
-    .set({ status: "open", closedBy: null, closedByName: "", closedAt: null, updatedBy: actor.id, updatedByName: actor.name, updatedAt: now })
-    .where(eq(dailyCashReportsTable.reportDate, parsedDate));
-  return getDailyCashRow(parsedDate);
+  const cleanReason = reopenDailyCashReasonSchema.parse(reason);
+  return withDailyCashDay(parsedDate, async (tx) => {
+    const [reopened] = await tx.update(dailyCashReportsTable)
+      .set({ status: "open", closedBy: null, closedByName: "", closedAt: null, updatedBy: actor.id, updatedByName: actor.name, updatedAt: new Date() })
+      .where(and(eq(dailyCashReportsTable.reportDate, parsedDate), eq(dailyCashReportsTable.status, "closed")))
+      .returning({ id: dailyCashReportsTable.id, closingBalance: dailyCashReportsTable.closingBalance });
+    if (reopened) {
+      await tx.insert(adminActivityLogsTable).values({
+        staffId: actor.id,
+        userName: actor.name,
+        action: "daily_cash_day_reopened",
+        entityType: "daily_cash_report",
+        entityId: reopened.id,
+        metadata: { reportDate: parsedDate, reason: cleanReason, previousClosingBalance: reopened.closingBalance },
+        ipAddress: requestContext?.ipAddress?.slice(0, 80),
+        userAgent: requestContext?.userAgent?.slice(0, 500),
+      });
+    }
+    return readDailyCashRow(parsedDate, tx);
+  });
 }
 
 /** موافقة المدير على فرق الصندوق. */
 export async function approveDailyCashReconciliation(reportDate: string, note: string, actor: DailyCashActor) {
-  await ensureDailyCashTables();
   if (!actor.canOverride) throw new Error("اعتماد فرق الصندوق يتطلب صلاحية مدير");
   const parsedDate = dateStringSchema.parse(reportDate);
-  const reconciliation = await db.query.dailyCashReconciliationsTable.findFirst({ where: eq(dailyCashReconciliationsTable.reportDate, parsedDate) });
-  if (!reconciliation) throw new Error("لا يوجد جرد لهذا اليوم بعد");
-  const now = new Date();
-  await db
-    .update(dailyCashReconciliationsTable)
-    .set({
-      approvalStatus: "approved",
-      approvedBy: actor.id,
-      approvedByName: actor.name,
-      approvalNote: note.trim() || null,
-      approvedAt: now,
-      updatedBy: actor.id,
-      updatedByName: actor.name,
-      updatedAt: now,
-    })
-    .where(eq(dailyCashReconciliationsTable.reportDate, parsedDate));
-  return getDailyCashRow(parsedDate);
+  return withDailyCashDay(parsedDate, async (tx) => {
+    const current = await readDailyCashRow(parsedDate, tx);
+    if (current.actualCashInDrawer === null) throw new Error("لا يوجد جرد لهذا اليوم بعد");
+    if (current.difference !== cashDifference(current.actualCashInDrawer, current.expectedCashBalance)) {
+      throw new Error("تغيّر الرصيد المتوقع. احفظ جرد النقد من جديد قبل الاعتماد");
+    }
+    if (current.approvalStatus === "approved") return current;
+    const now = new Date();
+    await tx.update(dailyCashReconciliationsTable)
+      .set({
+        approvalStatus: "approved",
+        approvedBy: actor.id,
+        approvedByName: actor.name,
+        approvalNote: note.trim() || null,
+        approvedAt: now,
+        updatedBy: actor.id,
+        updatedByName: actor.name,
+        updatedAt: now,
+      })
+      .where(eq(dailyCashReconciliationsTable.reportDate, parsedDate));
+    return readDailyCashRow(parsedDate, tx);
+  });
 }
 
 /** لوحة الإدارة المالية: كروت اليوم + الترحيل المقترَح. */

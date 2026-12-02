@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/hooks/use-toast";
-import { fileToDataUrl, adminFetch, formatCurrency, getCachedAdminMe } from "./_lib";
+import { fileToDataUrl, adminFetch, apiErrorMessage, formatCurrency, getCachedAdminMe } from "./_lib";
 import { EmptyState } from "./_layout";
 import { exportReport, type ReportColumn } from "@/lib/pdf-report";
 import { logoSrc, usePublicSettings } from "@/lib/public-settings";
@@ -51,7 +51,8 @@ export default function ExpensesPage({ startNew = false }: { startNew?: boolean 
 
   const { data: categories = [] } = useQuery<Category[]>({ queryKey: ["admin", "expense-categories"], queryFn: () => adminFetch("/admin/expense-categories") });
   const { data: koshas = [] } = useQuery<Array<{ id: number; name: string; financialCode?: string }>>({ queryKey: ["admin", "koshas"], queryFn: () => adminFetch("/admin/koshas") });
-  const { data: expenses = [], isLoading } = useQuery<Expense[]>({ queryKey: ["admin", "expenses", filters], queryFn: () => adminFetch(`/admin/expenses?${query}`) });
+  const expenseQuery = useQuery<Expense[]>({ queryKey: ["admin", "expenses", filters], queryFn: () => adminFetch(`/admin/expenses?${query}`) });
+  const expenses = expenseQuery.data ?? [];
   const total = expenses.reduce((sum, item) => sum + ((item.approvalStatus ?? "executed") === "executed" ? Number(item.amount ?? 0) : 0), 0);
   const byCategory = useMemo(() => {
     const map = new Map<string, number>();
@@ -200,11 +201,11 @@ export default function ExpensesPage({ startNew = false }: { startNew?: boolean 
         <div className="flex flex-wrap gap-2">
           <Button onClick={() => setForm(blankForm())} size="sm" className="gap-1.5"><Plus className="w-4 h-4" /> إضافة مصروف</Button>
           <Button variant={showCategories ? "default" : "outline"} size="sm" onClick={() => setShowCategories((value) => !value)} className="gap-1.5"><Tags className="w-4 h-4" /> التصنيفات</Button>
-          <Button variant="outline" size="sm" onClick={printReport} className="gap-1.5"><Printer className="w-4 h-4" /> طباعة A4</Button>
-          <Button variant="outline" size="sm" onClick={() => printReceipt("80mm")} className="gap-1.5" title="طباعة حرارية بعرض 80 ملم"><Printer className="w-4 h-4" /> طباعة 80mm</Button>
-          <Button variant="outline" size="sm" onClick={() => printReceipt("58mm")} className="gap-1.5" title="طباعة حرارية بعرض 58 ملم"><Printer className="w-4 h-4" /> طباعة 58mm</Button>
-          <Button variant="outline" size="sm" onClick={exportPdf} className="gap-1.5"><FileText className="w-4 h-4" /> PDF</Button>
-          <Button variant="outline" size="sm" onClick={exportExcel} className="gap-1.5"><FileSpreadsheet className="w-4 h-4" /> Excel</Button>
+          <Button variant="outline" size="sm" onClick={printReport} disabled={!expenseQuery.isSuccess} className="gap-1.5"><Printer className="w-4 h-4" /> طباعة A4</Button>
+          <Button variant="outline" size="sm" onClick={() => printReceipt("80mm")} disabled={!expenseQuery.isSuccess} className="gap-1.5" title="طباعة حرارية بعرض 80 ملم"><Printer className="w-4 h-4" /> طباعة 80mm</Button>
+          <Button variant="outline" size="sm" onClick={() => printReceipt("58mm")} disabled={!expenseQuery.isSuccess} className="gap-1.5" title="طباعة حرارية بعرض 58 ملم"><Printer className="w-4 h-4" /> طباعة 58mm</Button>
+          <Button variant="outline" size="sm" onClick={exportPdf} disabled={!expenseQuery.isSuccess} className="gap-1.5"><FileText className="w-4 h-4" /> PDF</Button>
+          <Button variant="outline" size="sm" onClick={exportExcel} disabled={!expenseQuery.isSuccess} className="gap-1.5"><FileSpreadsheet className="w-4 h-4" /> Excel</Button>
         </div>
       </div>
 
@@ -238,14 +239,16 @@ export default function ExpensesPage({ startNew = false }: { startNew?: boolean 
           <div className="text-xs text-muted-foreground text-left"><p>{expenseDateRangeLabel(filters.from, filters.to)}</p><p>{new Date().toLocaleString("ar-IQ-u-nu-latn")}</p></div>
         </div>
 
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        {expenseQuery.isSuccess && <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
           <div className="bg-card rounded-xl border border-border/30 p-4"><p className="text-xs text-muted-foreground">إجمالي المصاريف</p><p className="text-lg font-bold text-foreground">{formatCurrency(total)}</p></div>
           <div className="bg-card rounded-xl border border-border/30 p-4"><p className="text-xs text-muted-foreground">عدد المصاريف</p><p className="text-lg font-bold text-foreground">{expenses.length.toLocaleString("ar-IQ-u-nu-latn")}</p></div>
           {byCategory.slice(0, 2).map((item) => <div key={item.name} className="bg-card rounded-xl border border-border/30 p-4"><p className="text-xs text-muted-foreground">{item.name}</p><p className="text-lg font-bold text-foreground">{formatCurrency(item.amount)}</p></div>)}
-        </div>
+        </div>}
 
         <div className="bg-card rounded-xl border border-border/30 overflow-hidden">
-          {isLoading ? <div className="p-5"><Skeleton className="h-48 rounded-xl" /></div> : expenses.length === 0 ? <EmptyState message="لا توجد مصاريف ضمن الفلاتر" /> : (
+          {expenseQuery.isError ? (
+            <ExpenseReadError title="تعذر تحميل المصاريف" error={expenseQuery.error} retrying={expenseQuery.isFetching} onRetry={() => void expenseQuery.refetch()} />
+          ) : expenseQuery.isPending ? <div className="p-5"><Skeleton className="h-48 rounded-xl" /></div> : expenses.length === 0 ? <EmptyState message="لا توجد مصاريف ضمن الفلاتر" /> : (
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead><tr className="text-xs text-muted-foreground bg-background/50">{["التاريخ", "العنوان", "التصنيف", "الدفع", "المبلغ", "الحالة", "الإيصال", "بواسطة", "إجراءات"].map((h) => <th key={h} className="px-3 py-2.5 text-right">{h}</th>)}</tr></thead>
@@ -331,7 +334,8 @@ export function ExpenseCategoriesPage() {
   const qc = useQueryClient();
   const { toast } = useToast();
   const [draft, setDraft] = useState({ id: 0, nameAr: "", name: "", isActive: true });
-  const { data: categories = [], isLoading } = useQuery<Category[]>({ queryKey: ["admin", "expense-categories", "all"], queryFn: () => adminFetch("/admin/expense-categories?all=1") });
+  const categoryQuery = useQuery<Category[]>({ queryKey: ["admin", "expense-categories", "all"], queryFn: () => adminFetch("/admin/expense-categories?all=1") });
+  const categories = categoryQuery.data ?? [];
   const save = useMutation({
     mutationFn: () => adminFetch(draft.id ? `/admin/expense-categories/${draft.id}` : "/admin/expense-categories", { method: draft.id ? "PATCH" : "POST", body: JSON.stringify(draft) }),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["admin", "expense-categories"] }); setDraft({ id: 0, nameAr: "", name: "", isActive: true }); toast({ title: "تم حفظ التصنيف" }); },
@@ -352,12 +356,28 @@ export function ExpenseCategoriesPage() {
         <Button type="submit" disabled={save.isPending}>{draft.id ? "حفظ التعديل" : "إضافة تصنيف"}</Button>
       </form>
       <div className="bg-card rounded-xl border border-border/30 overflow-hidden">
-        {isLoading ? <div className="p-4"><Skeleton className="h-36 rounded-xl" /></div> : categories.length === 0 ? <EmptyState message="لا توجد تصنيفات" /> : (
+        {categoryQuery.isError ? (
+          <ExpenseReadError title="تعذر تحميل التصنيفات" error={categoryQuery.error} retrying={categoryQuery.isFetching} onRetry={() => void categoryQuery.refetch()} />
+        ) : categoryQuery.isPending ? <div className="p-4"><Skeleton className="h-36 rounded-xl" /></div> : categories.length === 0 ? <EmptyState message="لا توجد تصنيفات" /> : (
           <table className="w-full text-sm"><tbody className="divide-y divide-border/15">{categories.map((cat) => (
             <tr key={cat.id}><td className="px-4 py-3 font-medium text-foreground">{cat.nameAr}</td><td className="px-4 py-3 text-muted-foreground">{cat.name}</td><td className="px-4 py-3">{cat.isActive ? "فعال" : "معطل"}</td><td className="px-4 py-3"><div className="flex gap-1"><Button variant="ghost" onClick={() => setDraft({ id: cat.id, nameAr: cat.nameAr, name: cat.name, isActive: !!cat.isActive })} className="p-1.5 rounded text-primary hover:bg-primary/10"><Pencil className="w-4 h-4" /></Button><Button variant="ghost" onClick={() => confirm("حذف التصنيف؟") && remove.mutate(cat.id)} className="p-1.5 rounded text-status-danger hover:bg-status-danger/10"><Trash2 className="w-4 h-4" /></Button></div></td></tr>
           ))}</tbody></table>
         )}
       </div>
+    </div>
+  );
+}
+
+function ExpenseReadError({ title, error, retrying, onRetry }: { title: string; error: unknown; retrying: boolean; onRetry: () => void }) {
+  return (
+    <div className="space-y-3 p-5 text-center">
+      <div role="alert" className="space-y-1">
+        <p className="font-semibold text-status-danger">{title}</p>
+        <p className="text-sm text-muted-foreground">{apiErrorMessage(error)}</p>
+      </div>
+      <Button type="button" variant="outline" size="sm" onClick={onRetry} disabled={retrying}>
+        {retrying ? "جارٍ إعادة المحاولة…" : "إعادة المحاولة"}
+      </Button>
     </div>
   );
 }

@@ -34,8 +34,10 @@ findTrend(tree);assert.equal(trendQueries.length,1,"inspect the actual dashboard
 const trendCode=ts.transpileModule(`const trend=${trendQueries[0].getText(tree)};trend;`,{compilerOptions:{module:ts.ModuleKind.None,target:ts.ScriptTarget.ES2022}}).outputText;
 const trendQuery=dialect.sqlToQuery(vm.runInNewContext(trendCode,{sql,today:"2026-10-25",balanceSheetTransferSql:api.balanceSheetTransferSql,operatingReversalSql:api.operatingReversalSql}));
 assert.ok(trendQuery.params.includes("vp_partner_operating_advance"),"monthly trend must use the shared operating classifier: noncash attribution/capital/internal entitlement are not company operating revenue/expense");
-assert.equal((source.match(/cashNet: sql<number>`/g)||[]).length,2);
-for(const match of source.matchAll(/cashNet: sql<number>`([^`]+)`/g))assert.ok(match[1].includes("cashImpactSql()"),"reversal/recalculation cash totals exclude noncash sources");
+const signedCashBody = tree.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "masterCashSignedAmountSql");
+assert.ok(signedCashBody?.getText(tree).includes("cashImpactSql()"),"the shared cash amount excludes noncash sources");
+assert.equal((source.match(/cashNet: sql<string>`[^`]+masterCashSignedAmountSql\(\)/g)||[]).length,2,
+  "reversal and recalculation must use the same signed cash amount");
 assert.ok(readFileSync("src/server/daily-cash.ts","utf8").includes("partnershipOperatingPredicate("));
 // Revenue-only readers must not treat a reversal of an operating cost as sales.
 for(const [file,needle,count] of [
@@ -56,12 +58,14 @@ for(const [file,needle,count] of [
 }
 const health=readFileSync("src/server/integration-health.ts","utf8"),healthTree=ts.createSourceFile("health.ts",health,ts.ScriptTarget.Latest,true);
 const drift=healthTree.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==="computeCashboxDrift");
-assert.ok(drift?.getText(healthTree).includes("partnershipCashPredicate("),"cash reconciliation excludes noncash memos, including noncash operating costs");
+assert.ok(drift?.getText(healthTree).includes("masterCashSignedAmountSql()"),"drift preview matches reversal and next recalculation");
 const dashboard=tree.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==="getMasterCashDashboard")!;
 let revenueAggregates=0;
 const checkNet=(node:ts.Node)=>{if(ts.isPropertyAssignment(node)&&node.name.getText(tree)==="revenue"&&ts.isTaggedTemplateExpression(node.initializer)){
  revenueAggregates++;const actual=node.initializer.getText(tree);
  assert.ok(actual.includes("operatingReversalSql()")&&actual.includes("then -"),"every dashboard operating revenue aggregate nets reversals instead of treating cost reversal as income");
-}ts.forEachChild(node,checkNet);};checkNet(dashboard);assert.equal(revenueAggregates,3);
+}ts.forEachChild(node,checkNet);};checkNet(dashboard);assert.equal(revenueAggregates,2);
+assert.match(dashboard.getText(tree), /\.select\(executedOperatingTotals\)/);
+assert.match(dashboard.getText(tree), /\.\.\.executedOperatingTotals/);
 assert.match(readFileSync("src/server/api.ts","utf8"),/row\.direction === "revenue" && \(resolvePartnershipFinancialEffect\(row\)\?\.cash \?\? "in"\) === "in"/,"noncash attribution must not send a fake customer payment notification");
 console.log("PASS shared financial presentation/aggregate contracts: noncash separate from P&L, payouts/capital not expenses/revenue, cash rebuild/reversal predicates, daily/command-center classification and payment-notification guard.");

@@ -257,23 +257,25 @@ export async function getCustomerStatement(
       UNION ALL
       SELECT money_type, money_id, 'sales_invoice', invoice_id FROM owned
     )
-    SELECT t.source_type, t.source_id, 'payment' AS kind, f.transaction_time AS at,
+    SELECT t.source_type, t.source_id, 'payment' AS kind,
+           coalesce(f.transaction_date::text, f.transaction_time::text) AS at,
            coalesce(f.transaction_no, '#' || f.id) AS reference,
            coalesce(nullif(f.notes, ''), nullif(f.description, '')) AS note,
            CASE WHEN f.direction = 'revenue' THEN 0 ELSE f.amount::numeric END AS debit,
            CASE WHEN f.direction = 'revenue' THEN f.amount::numeric ELSE 0 END AS credit
     FROM targets t
     JOIN financial_transactions f ON f.source_type = t.money_type AND f.source_id = t.money_id::text
-    WHERE f.approval_status = 'executed'
+    WHERE f.approval_status = 'executed' AND (f.customer_id = ${cid} OR f.customer_id IS NULL)
     UNION ALL
-    SELECT t.source_type, t.source_id, 'receipt', coalesce(a.posted_at, v.date::timestamp), v.voucher_no, NULL,
+    SELECT t.source_type, t.source_id, 'receipt', coalesce(v.date::text, a.posted_at::text), v.voucher_no, NULL,
            0, greatest(a.amount::numeric - coalesce(a.reversed_amount::numeric, 0), 0)
     FROM targets t
     JOIN receipt_voucher_allocations a ON a.source_type = t.money_type AND a.source_id = t.money_id
     JOIN receipt_vouchers v ON v.id = a.receipt_voucher_id
     WHERE a.posted_at IS NOT NULL AND coalesce(v.approval_status, 'executed') = 'executed'
+      AND (a.customer_id = ${cid} OR a.customer_id IS NULL)
     UNION ALL
-    SELECT d.source_type, d.source_id, 'installment', f.transaction_time,
+    SELECT d.source_type, d.source_id, 'installment', coalesce(f.transaction_date::text, f.transaction_time::text),
            coalesce(f.transaction_no, '#' || f.id), coalesce(nullif(f.notes, ''), nullif(f.description, '')),
            CASE WHEN f.direction = 'revenue' THEN 0 ELSE f.amount::numeric END,
            CASE WHEN f.direction = 'revenue' THEN f.amount::numeric ELSE 0 END
@@ -283,19 +285,20 @@ export async function getCustomerStatement(
       (f.source_type = 'installment_contract' AND f.source_event IN ('payment', 'reconciliation', 'reversal') AND f.source_id = c.id::text)
       OR (f.source_type = 'installment_payment' AND EXISTS (
         SELECT 1 FROM installment_payments p WHERE p.contract_id = c.id AND p.id::text = f.source_id)))
-    WHERE d.source_type = 'sales_invoice'
+    WHERE d.source_type = 'sales_invoice' AND (f.customer_id = ${cid} OR f.customer_id IS NULL)
     UNION ALL
-    SELECT d.source_type, d.source_id, 'deposit', f.transaction_time,
+    SELECT d.source_type, d.source_id, 'deposit', coalesce(f.transaction_date::text, f.transaction_time::text),
            coalesce(f.transaction_no, '#' || f.id), coalesce(nullif(f.notes, ''), nullif(f.description, '')),
            CASE WHEN f.direction = 'expense' THEN 0 ELSE f.amount::numeric END,
            CASE WHEN f.direction = 'expense' THEN f.amount::numeric ELSE 0 END
     FROM docs d
     JOIN financial_transactions f ON f.source_type = 'equipment_rental_deposit' AND f.source_id = d.source_id::text
     WHERE d.source_type = 'rental_order' AND f.approval_status = 'executed'
+      AND (f.customer_id = ${cid} OR f.customer_id IS NULL)
       AND f.transaction_type IN ('er_deposit_apply', 'er_deposit_apply_reversal')
     UNION ALL
     -- Receipt money not applied to any document stays the customer's credit.
-    SELECT NULL, NULL, 'credit', coalesce(a.posted_at, v.date::timestamp), v.voucher_no, NULL,
+    SELECT NULL, NULL, 'credit', coalesce(v.date::text, a.posted_at::text), v.voucher_no, NULL,
            0, greatest(a.amount::numeric - coalesce(a.reversed_amount::numeric, 0), 0)
     FROM receipt_voucher_allocations a
     JOIN receipt_vouchers v ON v.id = a.receipt_voucher_id
