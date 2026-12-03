@@ -36,6 +36,16 @@ export type DailyCashBreakdown = {
   serviceOrderCount: number;
 };
 
+type PaymentMovement = { received: string; paid: string };
+
+export type DailyCashPaymentMovements = {
+  cash: PaymentMovement;
+  card: PaymentMovement;
+  transfer: PaymentMovement;
+  unspecified: PaymentMovement;
+  missingLedgerCount: number;
+};
+
 export type DailyCashRow = {
   reportDate: string;
   openingBalance: number;
@@ -379,6 +389,68 @@ function buildCashRow(
   };
 }
 
+async function summarizePaymentMovements(
+  range: { from: string; to: string },
+  matchingDays?: string[],
+): Promise<DailyCashPaymentMovements> {
+  const empty = { received: "0.00", paid: "0.00" };
+  const movements: DailyCashPaymentMovements = {
+    cash: empty,
+    card: empty,
+    transfer: empty,
+    unspecified: empty,
+    missingLedgerCount: 0,
+  };
+  if (matchingDays?.length === 0) return movements;
+  const dayFilter = matchingDays
+    ? sql`AND ft.transaction_date IN (${sql.join(matchingDays.map((day) => sql`${day}::date`), sql`, `)})`
+    : sql``;
+  const result = await db.execute<{
+    method: "cash" | "card" | "transfer" | "unspecified" | "missing";
+    received: string;
+    paid: string;
+    count: number;
+  }>(sql`
+    WITH movements AS (
+      SELECT CASE
+        WHEN entry.id IS NULL THEN 'missing'
+        WHEN account.code = '1010' OR account.account_type = 'bank' THEN 'transfer'
+        WHEN ft.source_type = 'asset_sale' AND account.code <> '1000' AND EXISTS (
+          SELECT 1 FROM asset_sales sale
+          WHERE sale.financial_account_id = account.id
+            AND sale.financial_transaction_id = COALESCE(ft.reversed_transaction_id, ft.id)
+            AND COALESCE(sale.collection_method, sale.payment_method) = 'bank_transfer'
+        ) THEN 'transfer'
+        WHEN account.code <> '1000' THEN NULL
+        -- Partial asset sales mark the transaction "other" even when this leg was paid in cash.
+        WHEN ft.source_type = 'asset_sale' OR ft.transaction_type = 'asset_sale' THEN 'cash'
+        WHEN ft.payment_method = 'cash' THEN 'cash'
+        WHEN ft.payment_method IN ('pos', 'card') THEN 'card'
+        WHEN ft.payment_method = 'transfer' THEN 'transfer'
+        ELSE 'unspecified'
+      END AS method, entry.entry_side, entry.amount
+      FROM financial_transactions ft
+      LEFT JOIN financial_ledger_entries entry ON entry.transaction_id = ft.id
+      LEFT JOIN financial_accounts account ON account.id = entry.account_id
+      WHERE ft.approval_status = 'executed'
+        AND ft.transaction_date BETWEEN ${range.from}::date AND ${range.to}::date
+        ${dayFilter}
+    )
+    SELECT method,
+      COALESCE(SUM(amount) FILTER (WHERE entry_side = 'debit'), 0.00)::text AS received,
+      COALESCE(SUM(amount) FILTER (WHERE entry_side = 'credit'), 0.00)::text AS paid,
+      COUNT(*)::int AS count
+    FROM movements
+    WHERE method IS NOT NULL
+    GROUP BY method
+  `);
+  for (const row of result.rows) {
+    if (row.method === "missing") movements.missingLedgerCount = row.count;
+    else movements[row.method] = { received: row.received, paid: row.paid };
+  }
+  return movements;
+}
+
 export async function listDailyCashRows(input: unknown) {
   await ensureDailyCashTables();
   const parsed = dailyCashListQuerySchema.parse(input);
@@ -410,6 +482,7 @@ export async function listDailyCashRows(input: unknown) {
       row.status,
     ].some((value) => String(value ?? "").toLowerCase().includes(search)));
   }
+  const paymentMovements = await summarizePaymentMovements(range, search ? rows.map((row) => row.reportDate) : undefined);
   const total = rows.length;
   const offset = (parsed.page - 1) * parsed.limit;
   const pageRows = rows.slice(offset, offset + parsed.limit);
@@ -431,6 +504,7 @@ export async function listDailyCashRows(input: unknown) {
   });
   return {
     data: pageRows,
+    paymentMovements,
     chart: rows.slice().reverse().map((row) => ({
       date: row.reportDate,
       sales: row.totalSales,

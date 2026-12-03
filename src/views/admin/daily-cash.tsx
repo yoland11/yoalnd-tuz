@@ -27,6 +27,7 @@ import { useToast } from "@/hooks/use-toast";
 import { EmptyState } from "./_layout";
 import { adminFetch, formatCurrency, formatMoney } from "./_lib";
 import { DateField } from "@/components/ui/date-field";
+import type { DailyCashPaymentMovements } from "@/server/daily-cash";
 
 type PageMode = "reports" | "reconciliation";
 type CashStatus = "balanced" | "surplus" | "shortage" | "not_reconciled";
@@ -60,6 +61,7 @@ type DailyCashRow = {
 
 type DailyCashPayload = {
   data: DailyCashRow[];
+  paymentMovements: DailyCashPaymentMovements;
   chart: { date: string; sales: number; expenses: number; closing: number; difference: number }[];
   totals: {
     openingBalance: number;
@@ -75,6 +77,13 @@ type DailyCashPayload = {
   from: string;
   to: string;
 };
+
+const PAYMENT_MOVEMENT_METHODS = [
+  { key: "cash", label: "نقد مسجّل" },
+  { key: "card", label: "بطاقات ونقاط بيع" },
+  { key: "transfer", label: "تحويلات مصرفية" },
+  { key: "unspecified", label: "وسيلة غير محددة" },
+] as const;
 
 type DailyCashColumn = {
   key: string;
@@ -156,6 +165,7 @@ function DailyCashPage({ mode }: { mode: PageMode }) {
 
   const rows = cashQuery.data?.data ?? [];
   const totals = cashQuery.data?.totals;
+  const paymentMovements = cashQuery.data?.paymentMovements;
   const totalPages = Math.max(1, Math.ceil((cashQuery.data?.total ?? 0) / (cashQuery.data?.limit ?? 20)));
 
   const saveReport = useMutation({
@@ -337,6 +347,12 @@ function DailyCashPage({ mode }: { mode: PageMode }) {
         </div>
       </div>
 
+      {cashQuery.isError && !cashQuery.data ? (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/40 bg-card p-4">
+          <p className="text-sm text-status-danger">تعذّر تحميل تقرير الصندوق.</p>
+          <Button variant="outline" size="sm" onClick={() => cashQuery.refetch()}>إعادة المحاولة</Button>
+        </div>
+      ) : (
       <div ref={pageRef} className="space-y-4">
         <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
           <StatCard label="رصيد الافتتاح" value={formatCurrency(totals?.openingBalance ?? 0)} icon={WalletCards} />
@@ -346,6 +362,40 @@ function DailyCashPage({ mode }: { mode: PageMode }) {
           <StatCard label="النقد الفعلي" value={formatCurrency(totals?.actualCashInDrawer ?? 0)} icon={WalletCards} />
           <StatCard label="فرق الجرد" value={formatCurrency(totals?.difference ?? 0)} icon={Wallet} />
         </div>
+
+        {paymentMovements && (
+          <section aria-labelledby="payment-movements-heading" className="space-y-3 rounded-xl border border-border/40 bg-card p-4">
+            <div>
+              <h2 id="payment-movements-heading" className="text-sm font-semibold">الحركات المرحّلة حسب وسيلة الدفع</h2>
+              <p className="text-xs text-muted-foreground">
+                من القيود المسجّلة للفترة المطابقة للفلاتر. تُراجع مع الجرد الفعلي ورصيد الإغلاق المحفوظ.
+              </p>
+            </div>
+            <table className="w-full text-sm">
+              <thead className="text-xs text-muted-foreground">
+                <tr>
+                  <th scope="col" className="pb-2 text-start">الوسيلة</th>
+                  <th scope="col" className="pb-2 text-center">مقبوضات</th>
+                  <th scope="col" className="pb-2 text-center">مدفوعات</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/30">
+                {PAYMENT_MOVEMENT_METHODS.map(({ key, label }) => (
+                  <tr key={key}>
+                    <th scope="row" className="py-2 text-start font-medium">{label}</th>
+                    <td className="py-2 text-center tabular-nums">{formatCurrency(paymentMovements[key].received)}</td>
+                    <td className="py-2 text-center tabular-nums">{formatCurrency(paymentMovements[key].paid)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {paymentMovements.missingLedgerCount > 0 && (
+              <p className="text-xs text-muted-foreground">
+                حركات منفّذة تحتاج مراجعة لغياب القيد: {paymentMovements.missingLedgerCount.toLocaleString("ar-IQ-u-nu-latn")}
+              </p>
+            )}
+          </section>
+        )}
 
         <div className="bg-card rounded-xl border border-border/40 p-4">
           <div className="flex items-center justify-between gap-3 mb-4">
@@ -418,6 +468,7 @@ function DailyCashPage({ mode }: { mode: PageMode }) {
           </div>
         </div>
       </div>
+      )}
 
       <style>{`
         .admin-daily-cash-input {
