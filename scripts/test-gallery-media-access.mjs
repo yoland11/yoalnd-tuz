@@ -69,6 +69,8 @@ function fixture(gallery = open, user = null, value = "data:image/png;base64,dGV
     ensureShootRow: async () => ({ id: 14, eventId: 15 }), baseUrlFromReq: () => "https://local.test",
     hasPermission: (actor, perm) => actor?.isActive && (actor.role === "admin" || actor.permissions.includes(perm)),
     fetch: async () => { state.fetches++; return new Response("synthetic-storage-bytes", { headers: { "content-type": "image/png" } }); },
+    // Cloud reads go through the storage provider boundary (local mode never calls Supabase directly).
+    cloudStorageProvider: () => ({ getObject: async () => { state.fetches++; return new Response("synthetic-storage-bytes", { headers: { "content-type": "image/png" } }); } }),
     isDataUrl: (value) => value.startsWith("data:"), parseDataUrl: () => ({ mime: "image/png", bytes: Buffer.from("test") }),
     bodyFromBuffer: (bytes) => bytes,
     upgradeStoredMedia: async (_kind, _id, value) => { state.upgrades++; return value; },
