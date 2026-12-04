@@ -13,6 +13,13 @@ files:
 extraResources:
   - from: assets
     to: assets
+  - from: ../local-server
+    to: local-server
+    filter:
+      - runner/**/*
+      - templates/**/*
+      - windows/**/*
+      - manifest.schema.json
 win:
   icon: assets/icon.png
   target:

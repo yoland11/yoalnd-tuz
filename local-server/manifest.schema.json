@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AJN ERP Local Offline Bundle",
+  "type": "object",
+  "required": ["schemaVersion", "product", "version", "generatedAt", "minimumSchemaVersion", "files"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "product": { "const": "AJN-ERP-LOCAL" },
+    "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+" },
+    "generatedAt": { "type": "string", "format": "date-time" },
+    "minimumSchemaVersion": { "type": "integer", "minimum": 1 },
+    "files": { "type": "array", "items": { "type": "object", "required": ["path", "size", "sha256"], "properties": { "path": { "type": "string" }, "size": { "type": "integer", "minimum": 0 }, "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" } } } }
+  },
+  "additionalProperties": false
+}

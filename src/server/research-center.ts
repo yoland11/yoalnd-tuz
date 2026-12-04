@@ -38,6 +38,13 @@ import { ensureResearchCenterTables } from "@/server/research-center-schema";
 import {getResearchPurchases,linkResearchPurchase} from './research-purchases';
 import { readResearchCanonicalPaymentState, readResearchPendingAmount } from "./research-payment-state";
 import { researchMoney } from "./research-payment-rules";
+import { getAjnRuntimeConfig } from "@/server/local-runtime";
+import {
+  createStorageProvider,
+  createSupabaseStorageProvider,
+  localFileSigningSecret,
+  signedLocalStorageHttpPath,
+} from "@/server/storage";
 
 export type ResearchAdminUser = {
   id: number;
@@ -237,11 +244,34 @@ async function persistFile(value: string, fileName: string, orderId: number, cla
   let validated:ReturnType<typeof validateResearchFileData>;
   try{validated=validateResearchFileData(value,fileName,claimedMime);}catch(err){throw new ResearchOperationError(err instanceof Error?err.message:"بيانات الملف غير صحيحة");}
   if (validated.existingUrl) throw new ResearchOperationError("ارفع محتوى الملف لإصدار جديد بدلاً من ربط ملف عام");
+  const bytes = validated.bytes!;
+  const checksum = createHash("sha256").update(bytes).digest("hex");
+  const runtime = getAjnRuntimeConfig();
+  if (runtime.mode === "local") {
+    // Local server: the file stays on this machine's protected storage, never a cloud bucket.
+    const stored = await createStorageProvider(runtime).put({
+      category: "research",
+      originalName: `${Date.now()}-${randomUUID()}.${validated.extension}`,
+      mime: validated.mime!,
+      bytes,
+      checksum,
+      actor: { id: 0, isAdmin: true, permissions: ["storage.admin"] },
+      access: { visibility: "private", ownerId: null },
+      metadata: { researchOrderId: orderId, originalName: fileName },
+    });
+    return {fileUrl:`local-private:${stored.ref}`, mimeType:validated.mime!, fileSize:bytes.length, checksum};
+  }
   if (!STORAGE_URL || !STORAGE_SERVICE_KEY || !RESEARCH_PRIVATE_BUCKET) throw new ResearchOperationError("خدمة تخزين الملفات الخاصة غير مهيأة",503,"STORAGE_UNAVAILABLE");
   const path = `research/${orderId}/${Date.now()}-${randomUUID()}.${validated.extension}`;
-  const response = await fetch(`${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${RESEARCH_PRIVATE_BUCKET}/${path}`, { method: "POST", headers: { authorization: `Bearer ${STORAGE_SERVICE_KEY}`, apikey: STORAGE_SERVICE_KEY, "content-type": validated.mime!, "x-upsert": "false" }, body: validated.bytes! });
+  const response = await createSupabaseStorageProvider(runtime).uploadObject({
+    bucket: RESEARCH_PRIVATE_BUCKET,
+    path,
+    mime: validated.mime!,
+    bytes,
+    upsert: false,
+  });
   if (!response.ok) throw new ResearchOperationError("تعذر حفظ الملف في التخزين",502,"STORAGE_UPLOAD_FAILED");
-  return {fileUrl:`private:${path}`, mimeType:validated.mime!, fileSize:validated.bytes!.length, checksum:createHash("sha256").update(validated.bytes!).digest("hex")};
+  return {fileUrl:`private:${path}`, mimeType:validated.mime!, fileSize:bytes.length, checksum};
 }
 
 function encodedStoragePath(path: string) {
@@ -254,29 +284,29 @@ export function validResearchPrivatePath(stored:string, orderId:number) {
   return !path.includes("%") && !path.includes("\\") && !path.split("/").some(segment => segment === ".." || segment === "." || !segment);
 }
 async function authorizedResearchFileUrl(stored: string, orderId:number) {
+  if (stored.startsWith("local-private:")) {
+    const runtime = getAjnRuntimeConfig();
+    if (runtime.mode !== "local") throw new ResearchOperationError("التخزين المحلي غير مهيأ",503,"STORAGE_UNAVAILABLE");
+    const ref = stored.slice("local-private:".length);
+    return signedLocalStorageHttpPath(
+      ref,
+      localFileSigningSecret(),
+      Date.now() + 15 * 60_000,
+    );
+  }
   if (!stored.startsWith("private:")) return stored;
   if (!STORAGE_URL || !STORAGE_SERVICE_KEY || !RESEARCH_PRIVATE_BUCKET)
     throw new ResearchOperationError("خدمة تخزين الملفات الخاصة غير مهيأة",503,"STORAGE_UNAVAILABLE");
   const path = stored.slice("private:".length);
   if (!validResearchPrivatePath(stored,orderId))
     throw new ResearchOperationError("مسار ملف البحث غير صالح",409,"INVALID_FILE_PATH");
-  const response = await fetch(
-    `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/sign/${RESEARCH_PRIVATE_BUCKET}/${encodedStoragePath(path)}`,
-    {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${STORAGE_SERVICE_KEY}`,
-        apikey: STORAGE_SERVICE_KEY,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ expiresIn: 900 }),
-    },
-  );
-  if (!response.ok) throw new ResearchOperationError("تعذر إصدار رابط آمن لملف البحث",502,"STORAGE_SIGNING_FAILED");
-  const payload = await response.json() as { signedURL?: string; signedUrl?: string };
-  const signed = payload.signedURL || payload.signedUrl;
-  if (!signed) throw new ResearchOperationError("تعذر إصدار رابط آمن لملف البحث",502,"STORAGE_SIGNING_FAILED");
-  return new URL(signed, `${STORAGE_URL.replace(/\/$/, "")}/`).toString();
+  const runtime = getAjnRuntimeConfig();
+  if (runtime.mode !== "cloud") throw new ResearchOperationError("خدمة تخزين الملفات الخاصة غير مهيأة",503,"STORAGE_UNAVAILABLE");
+  try {
+    return await createSupabaseStorageProvider(runtime).signObject(RESEARCH_PRIVATE_BUCKET, path, 900);
+  } catch {
+    throw new ResearchOperationError("تعذر إصدار رابط آمن لملف البحث",502,"STORAGE_SIGNING_FAILED");
+  }
 }
 
 async function createInvoiceTx(tx: Executor, order: any, customer: any, user?: ResearchAdminUser | null) {

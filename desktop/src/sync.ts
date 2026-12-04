@@ -1,6 +1,6 @@
 import { Notification, net, type Session, type WebContents } from "electron";
 import { randomUUID } from "node:crypto";
-import type { DesktopRequest, DesktopResponse, SyncState } from "./contracts.js";
+import type { DesktopRequest, DesktopResponse, DesktopRuntimeMode, SyncState } from "./contracts.js";
 import { LocalDatabase } from "./database.js";
 
 const QUEUEABLE_PATHS = [
@@ -61,9 +61,11 @@ export class SyncManager {
     private readonly session: Session,
     private readonly webContents: () => WebContents | null,
     private readonly allowedOrigin: string,
+    private readonly runtimeMode: DesktopRuntimeMode = "cloud-client",
   ) {}
 
   start() {
+    if (this.runtimeMode === "local-authority") return;
     this.timer = setInterval(() => { if (net.isOnline()) void this.syncNow(); }, 30_000);
     setTimeout(() => { if (net.isOnline()) void this.syncNow(); }, 2_000);
   }
@@ -85,6 +87,7 @@ export class SyncManager {
   }
 
   canQueue(request: DesktopRequest) {
+    if (this.runtimeMode === "local-authority") return false;
     const url = new URL(request.url);
     return url.origin === this.allowedOrigin && MUTATION_METHODS.has(request.method.toUpperCase()) && QUEUEABLE_PATHS.some((pattern) => pattern.test(url.pathname));
   }
@@ -161,6 +164,7 @@ export class SyncManager {
   }
 
   async syncNow() {
+    if (this.runtimeMode === "local-authority") return this.state();
     if (this.syncing || !net.isOnline()) return this.state();
     this.syncing = true;
     this.emit();
@@ -181,6 +185,12 @@ export class SyncManager {
     }
   }
 
-  retry(id: number) { this.database.retry(id); this.emit(); return this.syncNow(); }
-  discard(id: number) { this.database.discard(id); this.emit(); return this.state(); }
+  retry(id: number) {
+    if (this.runtimeMode === "local-authority") throw new Error("طابور المزامنة مقفل في وضع السيرفر المحلي");
+    this.database.retry(id); this.emit(); return this.syncNow();
+  }
+  discard(id: number) {
+    if (this.runtimeMode === "local-authority") throw new Error("لا يمكن حذف طابور قديم في وضع السيرفر المحلي");
+    this.database.discard(id); this.emit(); return this.state();
+  }
 }

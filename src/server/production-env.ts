@@ -1,5 +1,7 @@
 type Environment = NodeJS.ProcessEnv | Record<string, string | undefined>;
 
+import { AjnRuntimeConfigurationError, getAjnRuntimeConfig } from "./local-runtime";
+
 const PLACEHOLDER = /(replace[-_ ]?with|change[-_ ]?this|changeme|example\.(com|org)|your[-_ ]|password)/i;
 const TEST_DATABASE = /(^|[_-])(test|testing|spec)($|[_-])/i;
 
@@ -78,6 +80,40 @@ export function productionEnvironmentIssues(env: Environment = process.env) {
 
   if (ajnEnvironment !== "production")
     issues.push("AJN_ENV must be production in a production runtime");
+
+  const localRuntime = value(env, "AJN_RUNTIME_MODE") === "local";
+
+  if (localRuntime) {
+    try {
+      getAjnRuntimeConfig(env);
+    } catch (error) {
+      if (error instanceof AjnRuntimeConfigurationError) issues.push(...error.issues);
+      else issues.push("AJN local runtime configuration is invalid");
+    }
+
+    requireOneOf(issues, env, ["AUTH_SECRET", "SESSION_SECRET", "NEXTAUTH_SECRET"], {
+      secret: true,
+    });
+    requireValue(issues, env, "CRON_SECRET", { secret: true });
+
+    const databaseUrl = value(env, "DATABASE_URL");
+    if (databaseUrl) {
+      const name = databaseName(databaseUrl);
+      if (TEST_DATABASE.test(name)) issues.push("DATABASE_URL points to a test database");
+      if (value(env, "TEST_DATABASE_URL") === databaseUrl)
+        issues.push("DATABASE_URL must not equal TEST_DATABASE_URL in production");
+    }
+
+    if (value(env, "RATE_LIMIT_BACKEND") !== "postgres")
+      issues.push("RATE_LIMIT_BACKEND must be postgres in production");
+
+    if (value(env, "ADMIN_BOOTSTRAP_ENABLED") === "true") {
+      requireValue(issues, env, "ADMIN_USERNAME");
+      requireValue(issues, env, "ADMIN_PASSWORD", { secret: true });
+    }
+
+    return [...new Set(issues)];
+  }
 
   requireValue(issues, env, "DATABASE_URL", { secret: true });
   requireOneOf(issues, env, ["AUTH_SECRET", "SESSION_SECRET", "NEXTAUTH_SECRET"], {

@@ -786,6 +786,13 @@ export const NAV: NavItem[] = [
     perm: "system_health",
   },
   {
+    href: "/admin/local-server",
+    label: "إدارة السيرفر المحلي",
+    icon: Monitor,
+    perm: "backup",
+    adminOnly: true,
+  },
+  {
     href: "/admin/photography-operations",
     label: "عمليات التصوير",
     icon: Camera,

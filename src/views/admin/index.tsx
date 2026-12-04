@@ -75,6 +75,7 @@ const GalleryPage = lazy(() => import("./gallery"));
 const DeliveryPage = lazy(() => import("./delivery"));
 const DeliveryOrdersPage = lazy(() => import("./delivery-orders"));
 const SystemHealthPage = lazy(() => import("./system-health"));
+const LocalServerPage = lazy(() => import("./local-server"));
 const PhotographyOperationsPage = lazy(() => import("./photography-operations"));
 const PhotographyProductionPage = lazy(() => import("./photography-production"));
 const AlbumsPage = lazy(() => import("./albums"));
@@ -885,6 +886,13 @@ export default function Admin() {
             {() => (
               <Guard me={me} perm="system_health">
                 <SystemHealthPage />
+              </Guard>
+            )}
+          </Route>
+          <Route path="/admin/local-server">
+            {() => (
+              <Guard me={me} perm="backup">
+                <LocalServerPage />
               </Guard>
             )}
           </Route>

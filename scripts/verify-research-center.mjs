@@ -21,7 +21,7 @@ const checks = [
   ["existing customers and invoices reused", schema.includes("customersTable.id") && schema.includes("salesInvoicesTable.id") && server.includes("salesInvoiceItemsTable")],
   ["existing AJN accounting flow reused atomically", server.includes("createAndExecuteSourceFinancialTransaction") && server.includes('sourceType: "research_order"') && server.includes("pg_advisory_xact_lock") && server.includes("idempotencyKey")],
   ["chapter versions and customer approvals", server.includes("researchChapterVersionsTable") && server.includes("revision_requested") && publicUi.includes("طلب تعديل")],
-  ["versioned private Supabase file storage", server.includes("storage/v1/object/sign") && server.includes("RESEARCH_PRIVATE_BUCKET") && server.includes("researchFilesTable.version") && adminUi.includes("رفع إصدار")],
+  ["versioned private cloud/local file storage", server.includes("createSupabaseStorageProvider(runtime).signObject") && server.includes("signedLocalStorageHttpPath") && server.includes("RESEARCH_PRIVATE_BUCKET") && server.includes("researchFilesTable.version") && adminUi.includes("رفع إصدار")],
   ["six scholarly source adapters", ["searchCrossref", "searchOpenAlex", "searchSemantic", "searchPubMed", "searchDoaj", "searchArxiv"].every((adapter) => server.includes(adapter))],
   ["advanced source filters", ["author", "journal", "language", "category", "year"].every((filter) => adminUi.includes(`filters.${filter}`)) && server.includes('searchParams.get("author")')],
   ["Google Scholar safe external discovery", adminUi.includes("scholar.google.com/scholar")],

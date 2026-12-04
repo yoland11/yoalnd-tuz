@@ -1,8 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod/v4";
 import { db } from "@workspace/db";
 import { safeServerError } from "@/server/safe-server-log";
+import { getAjnRuntimeConfig } from "@/server/local-runtime";
+import { createStorageProvider, createSupabaseStorageProvider } from "@/server/storage";
 
 /**
  * Storage for scanned identity documents.
@@ -192,24 +195,35 @@ export async function uploadDocumentAsset(
 ): Promise<{ storagePath: string | null; inlineData: string | null; mime: string }> {
   const decoded = decodeDataUrl(dataUrl);
   const mime = decoded?.mime ?? "image/jpeg";
-  if (!decoded || !STORAGE_URL || !STORAGE_SERVICE_KEY || !PRIVATE_DOCUMENT_BUCKET) {
+  if (!decoded) {
+    return { storagePath: null, inlineData: dataUrl, mime };
+  }
+  const runtime = getAjnRuntimeConfig();
+  if (runtime.mode === "local") {
+    const stored = await createStorageProvider(runtime).put({
+      category: "documents",
+      originalName: `${documentId}-${Date.now()}-${randomUUID()}.${extensionFor(mime)}`,
+      mime,
+      bytes: decoded.bytes,
+      checksum: createHash("sha256").update(decoded.bytes).digest("hex"),
+      actor: { id: 0, isAdmin: true, permissions: ["storage.admin"] },
+      access: { visibility: "private", ownerId: null },
+      metadata: { documentId, securePrefix: SECURE_PREFIX },
+    });
+    return { storagePath: stored.ref, inlineData: null, mime };
+  }
+  if (!STORAGE_URL || !STORAGE_SERVICE_KEY || !PRIVATE_DOCUMENT_BUCKET) {
     return { storagePath: null, inlineData: dataUrl, mime };
   }
   const path = `${SECURE_PREFIX}/${documentId}/${Date.now()}-${randomUUID()}.${extensionFor(mime)}`;
   try {
-    const res = await fetch(
-      `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${PRIVATE_DOCUMENT_BUCKET}/${path}`,
-      {
-        method: "POST",
-        headers: {
-          apikey: STORAGE_SERVICE_KEY,
-          authorization: `Bearer ${STORAGE_SERVICE_KEY}`,
-          "content-type": mime,
-          "x-upsert": "true",
-        },
-        body: new Uint8Array(decoded.bytes),
-      },
-    );
+    const res = await createSupabaseStorageProvider(runtime).uploadObject({
+      bucket: PRIVATE_DOCUMENT_BUCKET,
+      path,
+      mime,
+      bytes: decoded.bytes,
+      upsert: true,
+    });
     if (!res.ok) {
       console.warn("document asset upload failed", { status: res.status });
       return { storagePath: null, inlineData: dataUrl, mime };
@@ -225,15 +239,23 @@ export async function uploadDocumentAsset(
 export async function readDocumentAsset(
   storagePath: string,
 ): Promise<{ mime: string; bytes: Buffer } | null> {
+  if (storagePath.startsWith("ajn-local://")) {
+    const runtime = getAjnRuntimeConfig();
+    if (runtime.mode !== "local") return null;
+    const stored = await createStorageProvider(runtime).open({
+      ref: storagePath,
+      actor: { id: 0, isAdmin: true, permissions: ["storage.admin"] },
+    });
+    return { mime: stored.mime, bytes: await readFile(stored.absolutePath) };
+  }
   if (!STORAGE_URL || !STORAGE_SERVICE_KEY) return null;
   if (storagePath.includes("..") || (!storagePath.startsWith(`${SECURE_PREFIX}/`) && !storagePath.startsWith(`${LEGACY_SECURE_PREFIX}/`))) return null;
   const bucket = storagePath.startsWith(`${SECURE_PREFIX}/`) ? PRIVATE_DOCUMENT_BUCKET : LEGACY_PUBLIC_BUCKET;
   if (!bucket) return null;
   try {
-    const res = await fetch(
-      `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${bucket}/${storagePath}`,
-      { headers: { apikey: STORAGE_SERVICE_KEY, authorization: `Bearer ${STORAGE_SERVICE_KEY}` } },
-    );
+    const runtime = getAjnRuntimeConfig();
+    if (runtime.mode !== "cloud") return null;
+    const res = await createSupabaseStorageProvider(runtime).getObject(bucket, storagePath);
     if (!res.ok) return null;
     return {
       mime: res.headers.get("content-type") ?? "image/jpeg",

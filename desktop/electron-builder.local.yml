@@ -1,0 +1,19 @@
+extends: ./electron-builder.yml
+appId: com.ajn.erp.desktop.local
+productName: AJN Local
+directories:
+  output: release-local-workstation
+extraMetadata:
+  productName: AJN Local
+  ajnLocalUrl: https://127.0.0.1:18443/admin/login
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+nsis:
+  artifactName: AJN-Local-Setup.${ext}
+  shortcutName: AJN Local
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  perMachine: false
+  runAfterFinish: false

@@ -29,6 +29,8 @@ import { readRequestBody } from "@/server/request-body";
 import { createApiErrorPayload, makeRequestId, type ApiErrorCode } from "@/server/write-safety";
 import { safeServerError } from "@/server/safe-server-log";
 import { GraduationOrderWriteConflict } from "@/server/graduation-write-guard";
+import { getAjnRuntimeConfig } from "@/server/local-runtime";
+import { createStorageProvider, createSupabaseStorageProvider, localStorageHttpPath } from "@/server/storage";
 import { applyGroupSashPricing, GroupSashPricingError, groupSashPrice, validateGroupSashPricing } from "@/lib/graduation-group-pricing";
 import { handleGraduationGroupPricing } from "@/server/graduation-group-pricing";
 import { canManageGraduationGroupPricing } from "@/lib/graduation-group-pricing-access";
@@ -478,23 +480,34 @@ async function persistMedia(value: unknown, folder: string) {
   const raw = String(value ?? "").trim();
   if (!raw || !raw.startsWith("data:")) return raw || null;
   const parsed = parseDataUrl(raw);
-  if (!parsed || !STORAGE_URL || !STORAGE_SERVICE_KEY) return raw;
+  if (!parsed) return raw;
+  const runtime = getAjnRuntimeConfig();
+  if (runtime.mode === "local") {
+    const checksum = createHash("sha256").update(parsed.bytes).digest("hex");
+    const stored = await createStorageProvider(runtime).put({
+      category: "graduation",
+      originalName: `${Date.now()}-${randomUUID()}.${storageExtension(parsed.mime)}`,
+      mime: parsed.mime,
+      bytes: parsed.bytes,
+      checksum,
+      actor: { id: 0, isAdmin: true, permissions: ["storage.admin"] },
+      access: { visibility: "public", ownerId: null },
+      metadata: { legacyFolder: folder },
+    });
+    return localStorageHttpPath(stored.ref);
+  }
+  if (!STORAGE_URL || !STORAGE_SERVICE_KEY) return raw;
   const path = `${folder}/${today()}/${Date.now()}-${randomUUID()}.${storageExtension(parsed.mime)}`;
-  const response = await fetch(
-    `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${STORAGE_BUCKET}/${path}`,
-    {
-      method: "POST",
-      headers: {
-        apikey: STORAGE_SERVICE_KEY,
-        authorization: `Bearer ${STORAGE_SERVICE_KEY}`,
-        "content-type": parsed.mime,
-        "x-upsert": "true",
-      },
-      body: parsed.bytes,
-    },
-  );
+  const cloudStorage = createSupabaseStorageProvider(runtime);
+  const response = await cloudStorage.uploadObject({
+    bucket: STORAGE_BUCKET,
+    path,
+    mime: parsed.mime,
+    bytes: parsed.bytes,
+    upsert: true,
+  });
   if (!response.ok) throw new Error("تعذر رفع ملف تصميم التخرج");
-  return `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/public/${STORAGE_BUCKET}/${path}`;
+  return cloudStorage.publicObjectUrl(STORAGE_BUCKET, path);
 }
 
 /** A photo the student replaces from the tracking link: same checks and storage as registration. */
@@ -539,6 +552,8 @@ function canDeleteGraduationGroup(user: GraduationAdminUser) {
 }
 
 function graduationMediaUrl(row: typeof galleryItemsTable.$inferSelect) {
+  if (row.mediaUrl.startsWith("ajn-local://"))
+    return localStorageHttpPath(row.mediaUrl);
   return row.mediaUrl.startsWith("data:")
     ? `/api/media/gallery/${row.id}?v=${row.updatedAt.getTime()}`
     : row.mediaUrl;

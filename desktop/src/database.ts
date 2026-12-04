@@ -143,6 +143,11 @@ export class LocalDatabase {
     return this.db.prepare("SELECT * FROM sync_operations WHERE status IN ('pending_sync','syncing') ORDER BY id ASC LIMIT ?").all(limit) as unknown as OperationRow[];
   }
 
+  listForCutover() {
+    const rows = this.db.prepare("SELECT status, entity_type, created_at FROM sync_operations WHERE status IN ('pending_sync','syncing','failed','conflict') ORDER BY id ASC").all() as unknown as Array<Pick<OperationRow, "status" | "entity_type" | "created_at">>;
+    return rows.map((row) => ({ status: row.status, entityType: row.entity_type, createdAt: row.created_at }));
+  }
+
   listOperations(limit = 200): SyncOperation[] {
     const rows = this.db.prepare("SELECT * FROM sync_operations ORDER BY id DESC LIMIT ?").all(limit) as unknown as OperationRow[];
     return rows.map((row) => ({

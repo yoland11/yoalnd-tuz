@@ -179,6 +179,9 @@ try {
 
   // Run application-level verification against the disposable clean schema.
   process.env.DATABASE_URL = databaseUrl(cleanDatabase);
+  process.env.AJN_RUNTIME_MODE = "cloud";
+  process.env.AJN_STORAGE_PROVIDER = "supabase";
+  process.env.APP_BASE_URL = "https://phase3-test.ajn.invalid";
   process.env.RATE_LIMIT_BACKEND = "postgres";
   process.env.AUTH_SECRET = "phase3-test-auth-secret-with-at-least-32-chars";
   process.env.ADMIN_BOOTSTRAP_ENABLED = "false";

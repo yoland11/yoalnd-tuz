@@ -14,6 +14,7 @@ import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/hooks/use-toast";
 import type {
   DesktopBackup, DesktopPrinter, DesktopSettings, DesktopSyncOperation, DesktopSyncState,
+  DesktopQueueCutoverStatus, DesktopRuntimeMode,
 } from "@/lib/desktop";
 
 const EMPTY_STATE: DesktopSyncState = {
@@ -57,13 +58,15 @@ export default function SyncCenterPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("attention");
+  const [runtimeMode, setRuntimeMode] = useState<DesktopRuntimeMode>("cloud-client");
+  const [cutover, setCutover] = useState<DesktopQueueCutoverStatus | null>(null);
 
   const refresh = useCallback(async () => {
     if (!desktop) return;
-    const [nextState, nextOperations, nextSettings, nextBackups, nextPrinters] = await Promise.all([
-      desktop.getSyncState(), desktop.listOperations(), desktop.getSettings(), desktop.listBackups(), desktop.listPrinters(),
+    const [nextState, nextOperations, nextSettings, nextBackups, nextPrinters, info, nextCutover] = await Promise.all([
+      desktop.getSyncState(), desktop.listOperations(), desktop.getSettings(), desktop.listBackups(), desktop.listPrinters(), desktop.info(), desktop.queueCutover(),
     ]);
-    setState(nextState); setOperations(nextOperations); setSettings(nextSettings); setBackups(nextBackups); setPrinters(nextPrinters);
+    setState(nextState); setOperations(nextOperations); setSettings(nextSettings); setBackups(nextBackups); setPrinters(nextPrinters); setRuntimeMode(info.runtimeMode); setCutover(nextCutover);
   }, [desktop]);
 
   useEffect(() => {
@@ -117,6 +120,18 @@ export default function SyncCenterPage() {
         <Metric icon={AlertTriangle} label="تعارضات" value={state.conflicts} tone={state.conflicts ? "danger" : "normal"} />
         <Metric icon={CheckCircle2} label="تمت مزامنتها" value={state.synced} tone="success" />
       </div>
+
+      {runtimeMode === "cloud-client" && cutover && cutover.pendingFinancial > 0 ? (
+        <section className="rounded-lg border border-status-warning/40 bg-status-warning/10 p-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div><h2 className="font-semibold text-status-warning">مصالحة مطلوبة قبل تفعيل السيرفر المحلي</h2><p className="mt-1 text-xs text-muted-foreground">راجع {cutover.pendingFinancial} عملية مالية: {cutover.entityTypes.join("، ")}. التسجيل لا يحذفها ولا يعيد إرسالها.</p></div>
+            <Button variant="outline" disabled={busy !== null} onClick={() => {
+              if (!window.confirm("أؤكد أنني راجعت العمليات المالية الظاهرة وسجلت قرارها قبل التحويل إلى السيرفر المحلي.")) return;
+              void act("queue-reconciliation", () => desktop.confirmQueueReconciliation().then(setCutover), "تم تسجيل مصالحة الطابور");
+            }}><CheckCircle2 />تسجيل المصالحة بعد المراجعة</Button>
+          </div>
+        </section>
+      ) : null}
 
       <section className="rounded-lg border border-border/50 bg-card p-4 shadow-sm">
         <div className="flex flex-wrap items-end justify-between gap-3">

@@ -1,4 +1,13 @@
 export type DesktopSyncStatus = "pending_sync" | "syncing" | "synced" | "failed" | "conflict";
+export type DesktopRuntimeMode = "cloud-client" | "local-authority";
+
+export type DesktopQueueCutoverStatus = {
+  allowed: boolean;
+  totalUnresolved: number;
+  pendingFinancial: number;
+  entityTypes: string[];
+  reconciledAt: string | null;
+};
 
 export type DesktopSyncOperation = {
   id: number;
@@ -42,7 +51,10 @@ export type DesktopPrinter = { name: string; displayName?: string; isDefault?: b
 
 export type AjnDesktopApi = {
   isDesktop: true;
-  info(): Promise<{ version: string; platform: string; packaged: boolean; appUrl: string }>;
+  info(): Promise<{ version: string; platform: string; packaged: boolean; appUrl: string; runtimeMode: DesktopRuntimeMode }>;
+  serviceControl(action: "start" | "stop" | "restart" | "status"): Promise<{ ok: true; action: string; services: Array<{ name: string; installed: boolean; status: string }> }>;
+  queueCutover(): Promise<DesktopQueueCutoverStatus | null>;
+  confirmQueueReconciliation(): Promise<DesktopQueueCutoverStatus>;
   request(request: { url: string; method: string; headers: Record<string, string>; body: string }): Promise<{
     status: number;
     statusText: string;

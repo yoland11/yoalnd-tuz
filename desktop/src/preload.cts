@@ -4,6 +4,9 @@ import type { DesktopRequest, DesktopResponse, DesktopSettings, SyncState } from
 const api = {
   isDesktop: true as const,
   info: () => ipcRenderer.invoke("desktop:info"),
+  serviceControl: (action: "start" | "stop" | "restart" | "status") => ipcRenderer.invoke("desktop:service-control", action),
+  queueCutover: () => ipcRenderer.invoke("desktop:queue-cutover"),
+  confirmQueueReconciliation: () => ipcRenderer.invoke("desktop:confirm-queue-reconciliation", "RECONCILE_LOCAL_AUTHORITY"),
   request: (request: DesktopRequest): Promise<DesktopResponse> => ipcRenderer.invoke("desktop:request", request),
   getSyncState: (): Promise<SyncState> => ipcRenderer.invoke("desktop:sync-state"),
   listOperations: () => ipcRenderer.invoke("desktop:list-operations"),

@@ -92,6 +92,8 @@ import {
   scryptSync,
   timingSafeEqual,
 } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { Readable } from "node:stream";
 import bcrypt from "bcryptjs";
 import { staffPhotoUpdateSchema } from "./staff-photo";
 import { staffPhoneUpdateSchema } from "./staff-phone";
@@ -245,6 +247,18 @@ import { recordOccasionFollowups, sweepOccasionFollowups } from '@/server/event-
 import { sweepEventCampaigns } from '@/server/event-messaging';
 import { CustomerFollowupError, completeFollowupConversion, resolveFollowupBookingCustomer } from "@/server/customer-followups";
 import type { FollowupActor } from "@/lib/customer-followups";
+import { getAjnRuntimeConfig } from "@/server/local-runtime";
+import { getLocalServerHealth } from "@/server/local-server-health";
+import { createLocalManualBackup } from "@/server/local-server-control";
+import {
+  createStorageProvider,
+  createSupabaseStorageProvider,
+  isLocalStorageHttpPath,
+  localFileSigningSecret,
+  localStorageHttpPath,
+  parseLocalStorageHttpToken,
+  verifySignedLocalStorageRequest,
+} from "@/server/storage";
 import {
   assertCurrentSchema,
   REQUIRED_SCHEMA_REVISION,
@@ -2729,12 +2743,20 @@ function taskPhotoInputs(value: unknown): TaskPhotoInput[] {
     if (!item || typeof item !== "object") continue;
     const source = item as Record<string, unknown>;
     const url = String(source.url ?? source.fileUrl ?? "").trim();
-    if (!url || url.length > 4_000 || !/^(https?:\/\/|\/api\/media\/)/i.test(url)) continue;
+    if (
+      !url ||
+      url.length > 4_000 ||
+      (!/^(https?:\/\/|\/api\/media\/)/i.test(url) && !isLocalStorageHttpPath(url))
+    ) continue;
     const thumbnail = String(source.thumbnailUrl ?? "").trim();
     photos.push({
       id: optionalPositiveId(source.id),
       url,
-      thumbnailUrl: thumbnail && /^(https?:\/\/|\/api\/media\/)/i.test(thumbnail) ? thumbnail.slice(0, 4_000) : null,
+      thumbnailUrl:
+        thumbnail &&
+        (/^(https?:\/\/|\/api\/media\/)/i.test(thumbnail) || isLocalStorageHttpPath(thumbnail))
+          ? thumbnail.slice(0, 4_000)
+          : null,
       fileName: nullableText(source.fileName ?? source.name)?.slice(0, 300) ?? null,
       mediaType: String(source.mediaType ?? "image").slice(0, 80),
       caption: nullableText(source.caption)?.slice(0, 500) ?? null,
@@ -5464,6 +5486,10 @@ const STORAGE_SERVICE_KEY =
   process.env.SUPABASE_SERVICE_ROLE ||
   "";
 
+function cloudStorageProvider() {
+  return createSupabaseStorageProvider(getAjnRuntimeConfig());
+}
+
 function isDataUrl(value: unknown): boolean {
   return typeof value === "string" && value.startsWith("data:");
 }
@@ -5524,6 +5550,7 @@ function publicMediaValue(
   index?: number,
 ) {
   if (!value || typeof value !== "string") return null;
+  if (value.startsWith("ajn-local://")) return localStorageHttpPath(value);
   // Product media is always served through our media endpoint.  Besides keeping
   // legacy data-URLs working, this prevents a browser from trying to read a
   // private Supabase bucket directly (which was the reason product cards could
@@ -5571,24 +5598,35 @@ async function persistDataUrlToStorage(
   value: string,
   folder: string,
 ): Promise<string> {
-  if (!STORAGE_URL || !STORAGE_SERVICE_KEY) return value;
   const parsed = parseDataUrl(value);
   if (!parsed) return value;
+  const runtime = getAjnRuntimeConfig();
+  if (runtime.mode === "local") {
+    const checksum = createHash("sha256").update(parsed.bytes).digest("hex");
+    const category = folder.split("/")[0] || "uploads";
+    const stored = await createStorageProvider(runtime).put({
+      category,
+      originalName: `${Date.now()}-${randomUUID()}.${storageExtension(parsed.mime)}`,
+      mime: parsed.mime,
+      bytes: parsed.bytes,
+      checksum,
+      actor: { id: 0, isAdmin: true, permissions: ["storage.admin"] },
+      access: { visibility: "public", ownerId: null },
+      metadata: { legacyFolder: folder },
+    });
+    return stored.ref;
+  }
+  if (!STORAGE_URL || !STORAGE_SERVICE_KEY) return value;
   const path = `${folder}/${new Date().toISOString().slice(0, 10)}/${Date.now()}-${randomUUID()}.${storageExtension(parsed.mime)}`;
   try {
-    const upload = await fetch(
-      `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${STORAGE_BUCKET}/${path}`,
-      {
-        method: "POST",
-        headers: {
-          apikey: STORAGE_SERVICE_KEY,
-          authorization: `Bearer ${STORAGE_SERVICE_KEY}`,
-          "content-type": parsed.mime,
-          "x-upsert": "true",
-        },
-        body: bodyFromBuffer(parsed.bytes),
-      },
-    );
+    const cloudStorage = cloudStorageProvider();
+    const upload = await cloudStorage.uploadObject({
+      bucket: STORAGE_BUCKET,
+      path,
+      mime: parsed.mime,
+      bytes: parsed.bytes,
+      upsert: true,
+    });
     if (!upload.ok) {
       console.warn("Supabase storage upload failed", {
         folder,
@@ -5596,7 +5634,7 @@ async function persistDataUrlToStorage(
       });
       return value;
     }
-    return `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/public/${STORAGE_BUCKET}/${path}`;
+    return cloudStorage.publicObjectUrl(STORAGE_BUCKET, path);
   } catch (err) {
     console.warn("Supabase storage upload failed", {
       folder,
@@ -5645,46 +5683,56 @@ async function storeCustomerPrivatePhoto(dataUrl: string, customerId: number) {
     throw new Error("صيغة الصورة غير صالحة");
   if (parsed.bytes.byteLength < 32 || parsed.bytes.byteLength > 5 * 1024 * 1024)
     throw new Error("حجم الصورة يجب أن يكون بين 32 بايت و5 ميغابايت");
+  const runtime = getAjnRuntimeConfig();
+  const checksum = createHash("sha256").update(parsed.bytes).digest("hex");
+  if (runtime.mode === "local") {
+    const stored = await createStorageProvider(runtime).put({
+      category: "customers",
+      originalName: `${customerId}-${randomUUID()}.${storageExtension(parsed.mime)}`,
+      mime: parsed.mime,
+      bytes: parsed.bytes,
+      checksum,
+      actor: { id: customerId, isAdmin: false, permissions: [] },
+      access: { visibility: "private", ownerId: customerId },
+      metadata: { customerId, kind: "private-photo" },
+    });
+    return { path: stored.ref, mime: parsed.mime, size: stored.size, checksum };
+  }
   if (!STORAGE_URL || !STORAGE_SERVICE_KEY || !CUSTOMER_PRIVATE_BUCKET)
     throw new Error("تخزين الصور الخاصة غير مهيأ");
-  const checksum = createHash("sha256").update(parsed.bytes).digest("hex");
   const path = `customers/private/${customerId}/${randomUUID()}.${storageExtension(parsed.mime)}`;
-  const response = await fetch(
-    `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${CUSTOMER_PRIVATE_BUCKET}/${path}`,
-    {
-      method: "POST",
-      headers: {
-        apikey: STORAGE_SERVICE_KEY,
-        authorization: `Bearer ${STORAGE_SERVICE_KEY}`,
-        "content-type": parsed.mime,
-        "x-upsert": "false",
-      },
-      body: bodyFromBuffer(parsed.bytes),
-    },
-  );
+  const response = await cloudStorageProvider().uploadObject({
+    bucket: CUSTOMER_PRIVATE_BUCKET,
+    path,
+    mime: parsed.mime,
+    bytes: parsed.bytes,
+    upsert: false,
+  });
   if (!response.ok) throw new Error("تعذر حفظ الصورة الخاصة");
   return { path, mime: parsed.mime, size: parsed.bytes.byteLength, checksum };
 }
 
 async function deleteCustomerPrivateObject(path: string | null | undefined) {
-  if (!path || !STORAGE_URL || !STORAGE_SERVICE_KEY || !CUSTOMER_PRIVATE_BUCKET)
+  if (!path) return;
+  const runtime = getAjnRuntimeConfig();
+  if (path.startsWith("ajn-local://")) {
+    if (runtime.mode !== "local") throw new Error("مرجع الصورة المحلية لا يطابق وضع التشغيل");
+    await createStorageProvider(runtime).delete({
+      ref: path,
+      actor: { id: 0, isAdmin: true, permissions: ["storage.admin"] },
+    });
     return;
-  await fetch(
-    `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${CUSTOMER_PRIVATE_BUCKET}/${path}`,
-    {
-      method: "DELETE",
-      headers: {
-        apikey: STORAGE_SERVICE_KEY,
-        authorization: `Bearer ${STORAGE_SERVICE_KEY}`,
-      },
-    },
-  ).catch(() => undefined);
+  }
+  if (!STORAGE_URL || !STORAGE_SERVICE_KEY || !CUSTOMER_PRIVATE_BUCKET) return;
+  await cloudStorageProvider().deleteObject(CUSTOMER_PRIVATE_BUCKET, path);
 }
 
 type ResumableImageSession = {
   actorId: number;
   path: string;
-  remoteUrl: string;
+  remoteUrl?: string;
+  providerSessionId?: string;
+  providerCategory?: string;
   size: number;
   checksum: string;
   mime: string;
@@ -5721,7 +5769,7 @@ function readImageUploadSession(value: unknown): ResumableImageSession | null {
     if (
       !Number.isInteger(parsed.actorId) ||
       !parsed.path ||
-      !parsed.remoteUrl ||
+      (!parsed.remoteUrl && !parsed.providerSessionId) ||
       parsed.expiresAt < Date.now()
     )
       return null;
@@ -5841,7 +5889,7 @@ function imageUploadPath(
 }
 
 function publicStorageUrl(path: string): string {
-  return `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/public/${STORAGE_BUCKET}/${path}`;
+  return cloudStorageProvider().publicObjectUrl(STORAGE_BUCKET, path);
 }
 
 function websiteLogoStoragePath(value: unknown): string | null {
@@ -5867,19 +5915,8 @@ function websiteLogoStoragePath(value: unknown): string | null {
   }
 }
 
-function storageHeaders(extra: HeadersInit = {}): Headers {
-  return new Headers({
-    apikey: STORAGE_SERVICE_KEY,
-    authorization: `Bearer ${STORAGE_SERVICE_KEY}`,
-    ...extra,
-  });
-}
-
 async function storageObjectExists(path: string) {
-  const response = await fetch(
-    `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${STORAGE_BUCKET}/${path}`,
-    { method: "HEAD", headers: storageHeaders() },
-  );
+  const response = await cloudStorageProvider().getObject(STORAGE_BUCKET, path, "HEAD");
   return response.ok;
 }
 
@@ -5901,10 +5938,7 @@ async function deleteWebsiteLogoObjectIfUnshared(
       JSON.stringify(setting.value ?? "").includes(currentUrl),
   );
   if (usedElsewhere) return false;
-  const response = await fetch(
-    `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${STORAGE_BUCKET}/${path}`,
-    { method: "DELETE", headers: storageHeaders() },
-  );
+  const response = await cloudStorageProvider().deleteObject(STORAGE_BUCKET, path);
   if (!response.ok) {
     console.warn("website logo cleanup failed", {
       action: "site_logo_cleanup",
@@ -5934,10 +5968,7 @@ async function cleanupUncommittedWebsiteLogo(
     const path = websiteLogoStoragePath(url);
     if (!path) continue;
     try {
-      const response = await fetch(
-        `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${STORAGE_BUCKET}/${path}`,
-        { method: "DELETE", headers: storageHeaders() },
-      );
+      const response = await cloudStorageProvider().deleteObject(STORAGE_BUCKET, path);
       if (!response.ok)
         console.warn("website logo orphan cleanup failed", {
           action: "site_logo_orphan_cleanup",
@@ -5956,10 +5987,7 @@ async function cleanupUncommittedWebsiteLogo(
 async function verifyStoredImage(
   session: ResumableImageSession,
 ): Promise<boolean> {
-  const response = await fetch(
-    `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${STORAGE_BUCKET}/${session.path}`,
-    { headers: storageHeaders() },
-  );
+  const response = await cloudStorageProvider().getObject(STORAGE_BUCKET, session.path);
   if (!response.ok) return false;
   const bytes = Buffer.from(await response.arrayBuffer());
   const digest = createHash("sha256").update(bytes).digest("hex");
@@ -5980,7 +6008,8 @@ async function handleImageUploads(req: NextRequest, parts: string[]) {
   if (req.method !== "POST") return error("الطريقة غير مدعومة", 405);
   const actor = await getAdminUser(req);
   if (!actor) return error("غير مخول", 401);
-  if (!STORAGE_URL || !STORAGE_SERVICE_KEY)
+  const runtime = getAjnRuntimeConfig();
+  if (runtime.mode === "cloud" && (!STORAGE_URL || !STORAGE_SERVICE_KEY))
     return error("تخزين الصور غير مهيأ حالياً.", 503);
   const action = parts[2];
   const data = await body(req);
@@ -6027,6 +6056,35 @@ async function handleImageUploads(req: NextRequest, parts: string[]) {
     if (!/^[a-f0-9]{64}$/.test(checksum))
       return error("بصمة الصورة غير صالحة", 422);
     const path = imageUploadPath(folder, checksum, data?.suffix, mime);
+    if (runtime.mode === "local") {
+      const provider = createStorageProvider(runtime);
+      const category = folder.split("/")[0] || "uploads";
+      const started = await provider.putChunk({
+        category,
+        originalName: path.split("/").at(-1) || `upload.${storageExtension(mime)}`,
+        mime,
+        totalSize: size,
+        offset: 0,
+        chunk: Buffer.alloc(0),
+        checksum,
+        actor: { id: actor.id, isAdmin: actor.role === "admin", permissions: actor.permissions },
+        access: { visibility: "public", ownerId: actor.id },
+        metadata: { legacyFolder: folder, legacyPath: path },
+      });
+      return json({
+        session: signImageUploadSession({
+          actorId: actor.id,
+          path,
+          providerSessionId: started.sessionId,
+          providerCategory: category,
+          size,
+          checksum,
+          mime,
+          expiresAt: Date.now() + 2 * 60 * 60 * 1000,
+        }),
+        offset: started.offset,
+      });
+    }
     if (await storageObjectExists(path))
       return json({
         url: publicStorageUrl(path),
@@ -6041,18 +6099,13 @@ async function handleImageUploads(req: NextRequest, parts: string[]) {
     ]
       .map(([key, value]) => `${key} ${Buffer.from(value).toString("base64")}`)
       .join(",");
-    const upstream = await fetch(
-      `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/upload/resumable`,
-      {
-        method: "POST",
-        headers: storageHeaders({
-          "tus-resumable": "1.0.0",
-          "upload-length": String(size),
-          "upload-metadata": metadata,
-          "x-upsert": "true",
-        }),
-      },
-    );
+    const cloudStorage = cloudStorageProvider();
+    const upstream = await cloudStorage.startResumable({
+      "tus-resumable": "1.0.0",
+      "upload-length": String(size),
+      "upload-metadata": metadata,
+      "x-upsert": "true",
+    });
     const location = upstream.headers.get("location");
     if (!upstream.ok || !location) {
       console.warn("Supabase resumable upload initialization failed", {
@@ -6062,7 +6115,7 @@ async function handleImageUploads(req: NextRequest, parts: string[]) {
     }
     const remoteUrl = new URL(
       location,
-      `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/upload/resumable`,
+      cloudStorage.resumableBaseUrl(),
     ).toString();
     const session = signImageUploadSession({
       actorId: actor.id,
@@ -6079,18 +6132,90 @@ async function handleImageUploads(req: NextRequest, parts: string[]) {
   const session = readImageUploadSession(data?.session);
   if (!session || session.actorId !== actor.id)
     return error("جلسة رفع الصور غير صالحة أو انتهت.", 401);
-  if (
-    !session.remoteUrl.startsWith(
-      `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/upload/resumable/`,
+  if (runtime.mode === "local") {
+    if (!session.providerSessionId || !session.providerCategory)
+      return error("جلسة رفع غير صالحة", 400);
+    const provider = createStorageProvider(runtime);
+    const storageActor = {
+      id: actor.id,
+      isAdmin: actor.role === "admin",
+      permissions: actor.permissions,
+    };
+    if (action === "status") {
+      const current = await provider.status(
+        session.providerSessionId,
+        storageActor,
+        session.providerCategory,
+      );
+      return json({
+        offset: current.offset,
+        ...(current.completed && current.object
+          ? { url: localStorageHttpPath(current.object.ref) }
+          : {}),
+      });
+    }
+    if (action === "cancel") {
+      await provider.cancelSession(session.providerSessionId, storageActor);
+      return json({ ok: true });
+    }
+    if (action !== "chunk") return error("إجراء رفع غير مدعوم", 404);
+    const offset = Number(data?.offset ?? -1);
+    let chunk: Buffer;
+    try {
+      chunk = Buffer.from(String(data?.chunk ?? ""), "base64");
+    } catch {
+      return error("جزء الصورة غير صالح", 422);
+    }
+    if (
+      !Number.isInteger(offset) ||
+      offset < 0 ||
+      chunk.length === 0 ||
+      chunk.length > MAX_IMAGE_UPLOAD_CHUNK_BYTES ||
+      offset + chunk.length > session.size
     )
-  )
+      return error("جزء الصورة خارج الحدود المسموح بها", 422);
+    const detectedMime = offset === 0
+      ? session.path.startsWith("uploads/tasks/")
+        ? taskFileMimeFromBytes(chunk, session.mime)
+        : imageMimeFromBytes(chunk)
+      : null;
+    if (
+      offset === 0 &&
+      (!detectedMime ||
+        (detectedMime !== session.mime &&
+          !(detectedMime === "image/heif" && session.mime === "image/heic")))
+    )
+      return error("محتوى الملف لا يطابق نوع الصورة المسموح", 415);
+    const result = await provider.putChunk({
+      sessionId: session.providerSessionId,
+      category: session.providerCategory,
+      originalName: session.path.split("/").at(-1) || `upload.${storageExtension(session.mime)}`,
+      mime: session.mime,
+      totalSize: session.size,
+      offset,
+      chunk,
+      checksum: session.checksum,
+      actor: storageActor,
+      access: { visibility: "public", ownerId: actor.id },
+      metadata: { legacyPath: session.path },
+    });
+    return json({
+      offset: result.offset,
+      ...(result.completed && result.object
+        ? { url: localStorageHttpPath(result.object.ref) }
+        : {}),
+    });
+  }
+  if (!session.remoteUrl)
     return error("جلسة رفع غير صالحة", 400);
+  const cloudStorage = cloudStorageProvider();
 
   if (action === "status") {
-    const upstream = await fetch(session.remoteUrl, {
-      method: "HEAD",
-      headers: storageHeaders({ "tus-resumable": "1.0.0" }),
-    });
+    const upstream = await cloudStorage.requestResumable(
+      session.remoteUrl,
+      "HEAD",
+      { "tus-resumable": "1.0.0" },
+    );
     if (!upstream.ok) return error("تعذر استئناف الرفع. أعد المحاولة.", 409);
     const offset = Math.max(
       0,
@@ -6102,10 +6227,7 @@ async function handleImageUploads(req: NextRequest, parts: string[]) {
   }
 
   if (action === "cancel") {
-    await fetch(
-      `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${STORAGE_BUCKET}/${session.path}`,
-      { method: "DELETE", headers: storageHeaders() },
-    );
+    await cloudStorage.deleteObject(STORAGE_BUCKET, session.path);
     return json({ ok: true });
   }
 
@@ -6138,15 +6260,16 @@ async function handleImageUploads(req: NextRequest, parts: string[]) {
         !(detectedMime === "image/heif" && session.mime === "image/heic")))
   )
     return error("محتوى الملف لا يطابق نوع الصورة المسموح", 415);
-  const upstream = await fetch(session.remoteUrl, {
-    method: "PATCH",
-    headers: storageHeaders({
+  const upstream = await cloudStorage.requestResumable(
+    session.remoteUrl,
+    "PATCH",
+    {
       "tus-resumable": "1.0.0",
       "upload-offset": String(offset),
       "content-type": "application/offset+octet-stream",
-    }),
-    body: bodyFromBuffer(chunk),
-  });
+    },
+    chunk,
+  );
   if (!upstream.ok)
     return error(
       upstream.status === 409
@@ -6160,10 +6283,7 @@ async function handleImageUploads(req: NextRequest, parts: string[]) {
   );
   if (nextOffset >= session.size) {
     if (!(await verifyStoredImage(session))) {
-      await fetch(
-        `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${STORAGE_BUCKET}/${session.path}`,
-        { method: "DELETE", headers: storageHeaders() },
-      );
+      await cloudStorage.deleteObject(STORAGE_BUCKET, session.path);
       return error("فشل التحقق من سلامة الصورة بعد رفعها.", 422);
     }
     return json({ offset: nextOffset, url: publicStorageUrl(session.path) });
@@ -15201,7 +15321,7 @@ async function handleProducts(req: NextRequest, parts: string[]) {
           ? sql`coalesce((select stock from products root where root.id = ${productsTable.sharedStockProductId}), ${productsTable.stock}) > 0`
           : undefined,
       ),
-      orderBy: (p, { desc }) => [desc(p.createdAt)],
+      orderBy: (p, { desc }) => [desc(p.createdAt), desc(p.id)],
       limit,
       offset,
     });
@@ -16250,6 +16370,12 @@ async function mediaResponseFromValue(req: NextRequest, value: unknown) {
   if (!value || typeof value !== "string")
     return error("الصورة غير موجودة", 404);
   const mediaValue = value;
+  if (mediaValue.startsWith("ajn-local://")) {
+    return NextResponse.redirect(
+      new URL(localStorageHttpPath(mediaValue), req.nextUrl.origin),
+      302,
+    );
+  }
   if (isDataUrl(mediaValue)) {
     const parsed = parseDataUrl(mediaValue);
     if (!parsed) return error("صيغة الصورة غير صالحة", 415);
@@ -16275,15 +16401,7 @@ async function mediaResponseFromValue(req: NextRequest, value: unknown) {
         remote.pathname.startsWith(publicPrefix)
       ) {
         const path = remote.pathname.slice(publicPrefix.length);
-        const upstream = await fetch(
-          `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${STORAGE_BUCKET}/${path}`,
-          {
-            headers: {
-              apikey: STORAGE_SERVICE_KEY,
-              authorization: `Bearer ${STORAGE_SERVICE_KEY}`,
-            },
-          },
-        );
+        const upstream = await cloudStorageProvider().getObject(STORAGE_BUCKET, path);
         if (!upstream.ok)
           return error(
             "تعذر تحميل الصورة",
@@ -16333,6 +16451,57 @@ async function canReadPhotographyGalleryMedia(req: NextRequest, gallery: Pick<ty
     )),
   ) });
   return Boolean(crew);
+}
+
+async function handleLocalFile(req: NextRequest, parts: string[]) {
+  if (req.method !== "GET") return error("الطريقة غير مدعومة", 405);
+  let ref: string;
+  let signedAccess = false;
+  try {
+    if (req.nextUrl.searchParams.has("signature")) {
+      ref = verifySignedLocalStorageRequest(req.nextUrl, localFileSigningSecret());
+      signedAccess = true;
+    } else {
+      ref = parseLocalStorageHttpToken(parts[1] ?? "");
+    }
+  } catch {
+    return error("مرجع الملف المحلي غير صالح", 400);
+  }
+  const runtime = getAjnRuntimeConfig();
+  if (runtime.mode !== "local") return error("الملف غير موجود", 404);
+  const provider = createStorageProvider(runtime);
+  const publicActor = { id: -1, isAdmin: false, permissions: [] as string[] };
+  let stored;
+  try {
+    stored = await provider.open({ ref, actor: publicActor });
+  } catch {
+    const user = signedAccess ? null : await getAdminUser(req);
+    if (!signedAccess && !user) return error("الملف غير موجود", 404);
+    try {
+      stored = await provider.open({
+        ref,
+        actor: signedAccess
+          ? { id: 0, isAdmin: true, permissions: ["storage.admin"] }
+          : {
+              id: user!.id,
+              isAdmin: user!.role === "admin",
+              permissions: user!.permissions,
+            },
+      });
+    } catch {
+      return error("الملف غير موجود", 404);
+    }
+  }
+  const stream = Readable.toWeb(createReadStream(stored.absolutePath));
+  return new NextResponse(stream as ReadableStream<Uint8Array>, {
+    headers: {
+      "Content-Type": stored.mime || "application/octet-stream",
+      "Content-Length": String(stored.size),
+      "Cache-Control": stored.access.visibility === "public" ? MEDIA_CACHE_HEADER : "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+    },
+  });
 }
 
 async function handleMedia(req: NextRequest, parts: string[]) {
@@ -19559,21 +19728,41 @@ async function handleCustomerPrivatePhoto(req: NextRequest, parts: string[]) {
       isNull(customerPrivatePhotosTable.deletedAt),
     ),
   });
-  if (
-    !photo ||
-    !STORAGE_URL ||
-    !STORAGE_SERVICE_KEY ||
-    !CUSTOMER_PRIVATE_BUCKET
-  )
-    return error("الصورة غير متوفرة", 404);
-  const object = await fetch(
-    `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${CUSTOMER_PRIVATE_BUCKET}/${photo.storagePath}`,
-    {
-      headers: {
-        apikey: STORAGE_SERVICE_KEY,
-        authorization: `Bearer ${STORAGE_SERVICE_KEY}`,
+  if (!photo) return error("الصورة غير متوفرة", 404);
+  const runtime = getAjnRuntimeConfig();
+  if (photo.storagePath.startsWith("ajn-local://")) {
+    if (runtime.mode !== "local") return error("الصورة غير متوفرة", 404);
+    const stored = await createStorageProvider(runtime).open({
+      ref: photo.storagePath,
+      actor: isSelf
+        ? { id: targetCustomerId, isAdmin: false, permissions: [] }
+        : { id: admin!.id, isAdmin: true, permissions: ["storage.admin"] },
+    });
+    if (canManagerView) {
+      await logCustomerAccountEvent(req, "viewed_private_customer_photo", {
+        customerId: targetCustomerId,
+        actorStaffId: admin!.id,
+        metadata: { managerId: admin!.id },
+      });
+    }
+    return new NextResponse(
+      Readable.toWeb(createReadStream(stored.absolutePath)) as ReadableStream<Uint8Array>,
+      {
+        headers: {
+          "content-type": stored.mime,
+          "content-length": String(stored.size),
+          "cache-control": "private, no-store",
+          "x-content-type-options": "nosniff",
+          "content-security-policy": "default-src 'none'; sandbox",
+        },
       },
-    },
+    );
+  }
+  if (!STORAGE_URL || !STORAGE_SERVICE_KEY || !CUSTOMER_PRIVATE_BUCKET)
+    return error("الصورة غير متوفرة", 404);
+  const object = await cloudStorageProvider().getObject(
+    CUSTOMER_PRIVATE_BUCKET,
+    photo.storagePath,
   );
   if (!object.ok || !object.body) return error("تعذر تحميل الصورة", 404);
   if (canManagerView) {
@@ -31249,6 +31438,24 @@ async function handleIntegrationOversight(
   section: string | undefined,
 ) {
   const method = req.method;
+
+  if (section === "local-server") {
+    const admin = await getAdminUser(req);
+    if (!admin) return error("غير مخول", 401);
+    if (admin.role !== "admin") return error("إدارة السيرفر المحلي متاحة للمدير الرئيسي فقط", 403);
+    if (getAjnRuntimeConfig().mode !== "local") return error("إدارة السيرفر المحلي غير مفعلة", 404);
+    const action = parts[2];
+    if (action === "status" && method !== "GET") return error("طريقة غير مدعومة", 405);
+    if (action === "health-check" && method !== "POST") return error("طريقة غير مدعومة", 405);
+    if (action === "backup" && method !== "POST") return error("طريقة غير مدعومة", 405);
+    if (action !== "status" && action !== "health-check" && action !== "backup") return error("المسار غير موجود", 404);
+    if (action === "backup") {
+      const result = await createLocalManualBackup();
+      void logAdminActivity(req, "local_backup_created", "local_backup", undefined, { backupId: result.manifest.backupId, createdAt: result.manifest.createdAt });
+      return json({ ok: true, backupId: result.manifest.backupId, createdAt: result.manifest.createdAt });
+    }
+    return json(await getLocalServerHealth({ id: admin.id, role: admin.role, permissions: admin.permissions }));
+  }
 
   if (section === "system-health") {
     const auth = await requireAnyPermission(req, [
@@ -63876,6 +64083,7 @@ async function handleBookingGroupPhotos(
   action?: string,
   restrictEditsToOwner = false,
 ) {
+  const runtime = getAjnRuntimeConfig();
   const booking = await db.query.serviceOrdersTable.findFirst({
     where: eq(serviceOrdersTable.id, bookingId),
   });
@@ -63902,16 +64110,34 @@ async function handleBookingGroupPhotos(
     : null;
   if (photoId && !photo) return error("الصورة غير موجودة", 404);
   if (method === "GET" && photo && action === "file") {
-    if (!BOOKING_GROUP_PHOTO_BUCKET || !STORAGE_URL || !STORAGE_SERVICE_KEY)
-      return error("تخزين الصور الخاصة غير مهيأ", 503);
     const thumbnailPath = typeof photo.metadata?.thumbnailPath === "string" ? photo.metadata.thumbnailPath : null;
     const useThumbnail = req.nextUrl.searchParams.get("size") === "thumb" && !!thumbnailPath;
     const objectPath = useThumbnail ? thumbnailPath : photo.storagePath;
+    if (objectPath?.startsWith("ajn-local://")) {
+      if (runtime.mode !== "local") return error("مسار الصورة غير صالح", 409);
+      const stored = await createStorageProvider(runtime).open({
+        ref: objectPath,
+        actor: { id: actor.id, isAdmin: true, permissions: ["storage.admin"] },
+      });
+      return new NextResponse(
+        Readable.toWeb(createReadStream(stored.absolutePath)) as ReadableStream<Uint8Array>,
+        { headers: {
+          "content-type": stored.mime,
+          "content-length": String(stored.size),
+          "cache-control": "private, no-store",
+          "x-content-type-options": "nosniff",
+          "content-security-policy": "default-src 'none'; sandbox",
+        } },
+      );
+    }
+    if (!BOOKING_GROUP_PHOTO_BUCKET || !STORAGE_URL || !STORAGE_SERVICE_KEY)
+      return error("تخزين الصور الخاصة غير مهيأ", 503);
     if (!objectPath?.startsWith(`bookings/group-photos/${bookingId}/`))
       return error("مسار الصورة غير صالح", 409);
-    const object = await fetch(`${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${BOOKING_GROUP_PHOTO_BUCKET}/${objectPath}`, {
-      headers: { apikey: STORAGE_SERVICE_KEY, authorization: `Bearer ${STORAGE_SERVICE_KEY}` },
-    });
+    const object = await cloudStorageProvider().getObject(
+      BOOKING_GROUP_PHOTO_BUCKET,
+      objectPath,
+    );
     if (!object.ok || !object.body) return error("تعذر تحميل الصورة", 502);
     return new NextResponse(object.body, { headers: {
       "content-type": useThumbnail ? String(photo.metadata?.thumbnailMime || "image/jpeg") : photo.mimeType || "application/octet-stream",
@@ -63923,7 +64149,7 @@ async function handleBookingGroupPhotos(
   if (photo && (method === "PATCH" || method === "DELETE") && restrictEditsToOwner && !isPhotographyManager(actor) && photo.uploadedBy !== actor.id)
     return error("تعديل أو حذف الصورة متاح لرافعها أو مدير التصوير", 403);
   if (method === "POST" && !photoId) {
-    if (!BOOKING_GROUP_PHOTO_BUCKET || !STORAGE_URL || !STORAGE_SERVICE_KEY)
+    if (runtime.mode === "cloud" && (!BOOKING_GROUP_PHOTO_BUCKET || !STORAGE_URL || !STORAGE_SERVICE_KEY))
       return error("تخزين الصور الخاصة غير مهيأ", 503);
     const form = await req.formData();
     const file = form.get("file");
@@ -63946,34 +64172,85 @@ async function handleBookingGroupPhotos(
         return error("صيغة الصورة المصغّرة غير مدعومة", 415);
     }
     const checksum = createHash("sha256").update(bytes).digest("hex");
-    const path = `bookings/group-photos/${bookingId}/${checksum}.${storageExtension(mime)}`;
-    const thumbnailPath = thumbnailBytes && thumbnailMime
+    let path = `bookings/group-photos/${bookingId}/${checksum}.${storageExtension(mime)}`;
+    let thumbnailPath = thumbnailBytes && thumbnailMime
       ? `bookings/group-photos/${bookingId}/${checksum}-thumb.${storageExtension(thumbnailMime)}` : null;
-    const existing = await db.query.photographyUploadsTable.findFirst({
-      where: and(eq(photographyUploadsTable.bookingId, bookingId), eq(photographyUploadsTable.kind, "group_photo"), eq(photographyUploadsTable.storagePath, path)),
-    });
+    const existingRows = runtime.mode === "local"
+      ? await db.query.photographyUploadsTable.findMany({
+          where: and(eq(photographyUploadsTable.bookingId, bookingId), eq(photographyUploadsTable.kind, "group_photo")),
+        })
+      : [];
+    const existing = runtime.mode === "local"
+      ? existingRows.find((row) => row.metadata?.checksum === checksum)
+      : await db.query.photographyUploadsTable.findFirst({
+          where: and(eq(photographyUploadsTable.bookingId, bookingId), eq(photographyUploadsTable.kind, "group_photo"), eq(photographyUploadsTable.storagePath, path)),
+        });
     if (existing) return json({ data: bookingGroupPhotoJson(existing, base, null), duplicate: true });
-    const stored = await fetch(`${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${BOOKING_GROUP_PHOTO_BUCKET}/${path}`, {
-      method: "POST",
-      headers: { apikey: STORAGE_SERVICE_KEY, authorization: `Bearer ${STORAGE_SERVICE_KEY}`, "content-type": mime, "x-upsert": "false" },
-      body: bodyFromBuffer(bytes),
-    });
-    if (!stored.ok && stored.status !== 409) return error("تعذر حفظ الصورة الخاصة", 503);
-    if (thumbnailBytes && thumbnailMime && thumbnailPath) {
-      const storedThumbnail = await fetch(`${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${BOOKING_GROUP_PHOTO_BUCKET}/${thumbnailPath}`, {
-        method: "POST",
-        headers: { apikey: STORAGE_SERVICE_KEY, authorization: `Bearer ${STORAGE_SERVICE_KEY}`, "content-type": thumbnailMime, "x-upsert": "false" },
-        body: bodyFromBuffer(thumbnailBytes),
+    if (runtime.mode === "local") {
+      const provider = createStorageProvider(runtime);
+      const stored = await provider.put({
+        category: "bookings",
+        originalName: file.name.slice(0, 255),
+        mime,
+        bytes,
+        checksum,
+        actor: { id: actor.id, isAdmin: actor.role === "admin", permissions: actor.permissions },
+        access: { visibility: "private", ownerId: actor.id },
+        metadata: { bookingId, kind: "group-photo" },
       });
-      if (!storedThumbnail.ok && storedThumbnail.status !== 409) return error("تعذر حفظ الصورة المصغّرة", 503);
+      path = stored.ref;
+      if (thumbnailBytes && thumbnailMime) {
+        const thumbnailStored = await provider.put({
+          category: "bookings",
+          originalName: `${file.name.slice(0, 220)}-thumbnail`,
+          mime: thumbnailMime,
+          bytes: thumbnailBytes,
+          checksum: createHash("sha256").update(thumbnailBytes).digest("hex"),
+          actor: { id: actor.id, isAdmin: actor.role === "admin", permissions: actor.permissions },
+          access: { visibility: "private", ownerId: actor.id },
+          metadata: { bookingId, kind: "group-photo-thumbnail" },
+        });
+        thumbnailPath = thumbnailStored.ref;
+      }
+    } else {
+      const cloudStorage = cloudStorageProvider();
+      const stored = await cloudStorage.uploadObject({
+        bucket: BOOKING_GROUP_PHOTO_BUCKET,
+        path,
+        mime,
+        bytes,
+        upsert: false,
+      });
+      if (!stored.ok && stored.status !== 409) return error("تعذر حفظ الصورة الخاصة", 503);
+      if (thumbnailBytes && thumbnailMime && thumbnailPath) {
+        const storedThumbnail = await cloudStorage.uploadObject({
+          bucket: BOOKING_GROUP_PHOTO_BUCKET,
+          path: thumbnailPath,
+          mime: thumbnailMime,
+          bytes: thumbnailBytes,
+          upsert: false,
+        });
+        if (!storedThumbnail.ok && storedThumbnail.status !== 409) return error("تعذر حفظ الصورة المصغّرة", 503);
+      }
     }
     const note = String(form.get("note") ?? "").trim().slice(0, 1000);
     const [row] = await db.transaction(async (tx) => {
       await tx.execute(sql`select pg_advisory_xact_lock(734722, ${bookingId})`);
-      const found = await tx.query.photographyUploadsTable.findFirst({
-        where: and(eq(photographyUploadsTable.bookingId, bookingId), eq(photographyUploadsTable.kind, "group_photo"), eq(photographyUploadsTable.storagePath, path)),
+      const candidates = await tx.query.photographyUploadsTable.findMany({
+        where: and(eq(photographyUploadsTable.bookingId, bookingId), eq(photographyUploadsTable.kind, "group_photo")),
       });
-      if (found) return [found];
+      const found = runtime.mode === "local"
+        ? candidates.find((item) => item.metadata?.checksum === checksum)
+        : candidates.find((item) => item.storagePath === path);
+      if (found) {
+        if (runtime.mode === "local") {
+          const provider = createStorageProvider(runtime);
+          await provider.delete({ ref: path, actor: { id: 0, isAdmin: true, permissions: ["storage.admin"] } });
+          if (thumbnailPath)
+            await provider.delete({ ref: thumbnailPath, actor: { id: 0, isAdmin: true, permissions: ["storage.admin"] } });
+        }
+        return [found];
+      }
       return tx.insert(photographyUploadsTable).values({
         bookingId,
         kind: "group_photo",
@@ -63999,6 +64276,20 @@ async function handleBookingGroupPhotos(
     return json({ data: bookingGroupPhotoJson(updated, base, null) });
   }
   if (method === "DELETE" && photo) {
+    const storagePath = photo.storagePath;
+    if (runtime.mode === "local" && storagePath?.startsWith("ajn-local://")) {
+      const provider = createStorageProvider(runtime);
+      await provider.delete({
+        ref: storagePath,
+        actor: { id: 0, isAdmin: true, permissions: ["storage.admin"] },
+      });
+      const thumbnailPath = typeof photo.metadata?.thumbnailPath === "string" ? photo.metadata.thumbnailPath : null;
+      if (thumbnailPath?.startsWith("ajn-local://"))
+        await provider.delete({
+          ref: thumbnailPath,
+          actor: { id: 0, isAdmin: true, permissions: ["storage.admin"] },
+        });
+    }
     await db.delete(photographyUploadsTable).where(eq(photographyUploadsTable.id, photo.id));
     await logAdminActivity(req, "booking_group_photo_removed", "service_order", bookingId, { photoId: photo.id });
     return json({ ok: true });
@@ -75937,6 +76228,9 @@ async function restoreBackupMediaFiles(payload: BackupPayload) {
     ? payload.mediaFiles
     : [];
   if (!mediaFiles.length) return { restored: 0, skipped: 0 };
+  const runtime = getAjnRuntimeConfig();
+  if (runtime.mode === "local")
+    return { restored: 0, skipped: mediaFiles.length };
   if (!STORAGE_URL || !STORAGE_SERVICE_KEY)
     return { restored: 0, skipped: mediaFiles.length };
   let restored = 0;
@@ -75947,19 +76241,13 @@ async function restoreBackupMediaFiles(payload: BackupPayload) {
       continue;
     }
     try {
-      const upload = await fetch(
-        `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${STORAGE_BUCKET}/${file.path}`,
-        {
-          method: "POST",
-          headers: {
-            apikey: STORAGE_SERVICE_KEY,
-            authorization: `Bearer ${STORAGE_SERVICE_KEY}`,
-            "content-type": file.contentType || "application/octet-stream",
-            "x-upsert": "true",
-          },
-          body: bodyFromBuffer(Buffer.from(file.base64, "base64")),
-        },
-      );
+      const upload = await createSupabaseStorageProvider(runtime).uploadObject({
+        bucket: STORAGE_BUCKET,
+        path: file.path,
+        mime: file.contentType || "application/octet-stream",
+        bytes: Buffer.from(file.base64, "base64"),
+        upsert: true,
+      });
       if (upload.ok) restored += 1;
       else skipped += 1;
     } catch {
@@ -76021,26 +76309,36 @@ async function importBackupPayload(payload: any) {
 }
 
 async function uploadBackupPayload(payload: BackupPayload, snapshotNo: string) {
+  const runtime = getAjnRuntimeConfig();
+  if (runtime.mode === "local") {
+    const bytes = Buffer.from(JSON.stringify(payload, null, 2), "utf8");
+    const stored = await createStorageProvider(runtime).put({
+      category: "backups",
+      originalName: `${snapshotNo}.json`,
+      mime: "application/json; charset=utf-8",
+      bytes,
+      checksum: createHash("sha256").update(bytes).digest("hex"),
+      actor: { id: 0, isAdmin: true, permissions: ["storage.admin"] },
+      access: { visibility: "private", ownerId: null },
+      metadata: { kind: "legacy-disaster-recovery", snapshotNo },
+    });
+    return stored.ref;
+  }
   if (!STORAGE_URL || !STORAGE_SERVICE_KEY) return null;
   const path = `disaster-recovery/${snapshotNo}.json`;
-  const upload = await fetch(
-    `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/${STORAGE_BUCKET}/${path}`,
-    {
-      method: "POST",
-      headers: {
-        apikey: STORAGE_SERVICE_KEY,
-        authorization: `Bearer ${STORAGE_SERVICE_KEY}`,
-        "content-type": "application/json; charset=utf-8",
-        "x-upsert": "true",
-      },
-      body: JSON.stringify(payload, null, 2),
-    },
-  );
+  const cloudStorage = createSupabaseStorageProvider(runtime);
+  const upload = await cloudStorage.uploadObject({
+    bucket: STORAGE_BUCKET,
+    path,
+    mime: "application/json; charset=utf-8",
+    bytes: Buffer.from(JSON.stringify(payload, null, 2), "utf8"),
+    upsert: true,
+  });
   if (!upload.ok) {
     console.warn("backup storage upload failed", { status: upload.status });
     return null;
   }
-  return `${STORAGE_URL.replace(/\/$/, "")}/storage/v1/object/public/${STORAGE_BUCKET}/${path}`;
+  return cloudStorage.publicObjectUrl(STORAGE_BUCKET, path);
 }
 
 function toCsv(rows: any[]): string {
@@ -77873,6 +78171,8 @@ export async function handleApi(req: NextRequest, rawParts: string[] = []) {
             : // Distinct from root "gallery", which is the public marketing gallery.
               root === "photo-gallery"
               ? await handleClientGallery(req, parts)
+              : root === "local-files"
+                ? await handleLocalFile(req, parts)
               : root === "media"
                 ? await handleMedia(req, parts)
                 : root === "uploads"

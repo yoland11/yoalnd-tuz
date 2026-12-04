@@ -1,6 +1,10 @@
 import { sql } from "drizzle-orm";
 import { db } from "@workspace/db";
 import { masterCashSignedAmountSql } from "./master-cash-box";
+import { constants } from "node:fs";
+import { access } from "node:fs/promises";
+import { getAjnRuntimeConfig } from "@/server/local-runtime";
+import { createSupabaseStorageProvider } from "@/server/storage";
 
 /**
  * Cross-module oversight: a read-only health monitor, the cashbox drift used by
@@ -281,24 +285,37 @@ async function buildSystemHealth(): Promise<HealthReport> {
   ).replace(/\/$/, "");
   const storageKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_ROLE || "";
   const storageBucket = process.env.SUPABASE_STORAGE_BUCKET || process.env.SUPABASE_BUCKET || "ajn-assets";
+  const runtime = getAjnRuntimeConfig();
   const hasVapid = Boolean(
     (process.env.VAPID_PUBLIC_KEY || process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY) &&
       process.env.VAPID_PRIVATE_KEY && process.env.VAPID_SUBJECT,
   );
 
   checks.push(
-    await safeCheck("supabase", "Supabase", async () => ({
+    await safeCheck("supabase", "Supabase", async () => runtime.mode === "local" ? ({
+      status: "ok",
+      value: "Not required (local mode)",
+      detail: "Daily operation uses the shop server and does not require a Supabase subscription.",
+    }) : ({
       status: storageUrl ? "ok" : "warn",
       value: storageUrl ? "Configured" : "Not configured",
       detail: storageUrl ? "Server endpoint configured." : "Public media URLs continue to work without a server endpoint.",
     })),
     await safeCheck("storage", "Storage", async () => {
+      if (runtime.mode === "local") {
+        await access(runtime.storageRoot, constants.R_OK | constants.W_OK);
+        return {
+          status: "ok",
+          value: "Local storage accessible",
+          detail: "The protected AJN storage directory is readable and writable.",
+        };
+      }
       if (!storageUrl || !storageKey)
         return { status: "warn", value: "Pending Configuration", detail: "Service-role bucket validation is unavailable; image fallback remains enabled." };
-      const response = await fetch(`${storageUrl}/storage/v1/bucket/${encodeURIComponent(storageBucket)}`, {
-        headers: { apikey: storageKey, authorization: `Bearer ${storageKey}` },
-        signal: AbortSignal.timeout(5_000),
-      });
+      const response = await createSupabaseStorageProvider(runtime).bucketStatus(
+        storageBucket,
+        AbortSignal.timeout(5_000),
+      );
       return {
         status: response.ok ? "ok" : "warn",
         value: response.ok ? "Bucket accessible" : `HTTP ${response.status}`,
@@ -306,6 +323,11 @@ async function buildSystemHealth(): Promise<HealthReport> {
       };
     }),
     await safeCheck("realtime", "Realtime", async () => {
+      if (runtime.mode === "local") return {
+        status: "ok",
+        value: "Local server authority",
+        detail: "All shop devices read current data from the same local PostgreSQL server.",
+      };
       const hasAnon = Boolean(process.env.SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY);
       return {
         status: storageUrl && hasAnon ? "ok" : "warn",

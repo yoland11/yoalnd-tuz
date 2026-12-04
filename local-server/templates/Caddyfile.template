@@ -1,0 +1,6 @@
+https://{{AJN_HOSTNAME}} {
+  tls internal
+  encode zstd gzip
+  reverse_proxy 127.0.0.1:{{AJN_NEXT_PORT}}
+  header -Server
+}

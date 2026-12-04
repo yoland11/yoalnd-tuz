@@ -13,19 +13,23 @@ import {
 } from "electron";
 import electronUpdater from "electron-updater";
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { DesktopRequest, DesktopSettings } from "./contracts.js";
 import { LocalDatabase } from "./database.js";
 import { SyncManager } from "./sync.js";
+import { evaluateQueueCutover, resolveDesktopRuntime } from "./runtime.js";
 
 const dirname = path.dirname(fileURLToPath(import.meta.url));
 const { autoUpdater } = electronUpdater;
 const isDevelopment = !app.isPackaged;
-const defaultUrl = isDevelopment
-  ? "http://127.0.0.1:3000/admin/dashboard"
-  : "https://alijan-koshat.vercel.app/admin/dashboard";
-const appUrl = process.env.AJN_DESKTOP_URL || defaultUrl;
-const allowedOrigin = new URL(appUrl).origin;
+const packagedLocalUrl = isDevelopment
+  ? undefined
+  : (JSON.parse(readFileSync(path.join(app.getAppPath(), "package.json"), "utf8")) as { ajnLocalUrl?: string }).ajnLocalUrl;
+const desktopRuntime = resolveDesktopRuntime(process.env, isDevelopment, packagedLocalUrl);
+const appUrl = desktopRuntime.appUrl;
+const allowedOrigin = desktopRuntime.origin;
 const partitionName = "persist:ajn-desktop";
 
 let mainWindow: BrowserWindow | null = null;
@@ -38,6 +42,25 @@ function assetPath(name: string) {
   return app.isPackaged
     ? path.join(process.resourcesPath, "assets", name)
     : path.join(dirname, "..", "assets", name);
+}
+
+function windowsControlPath() {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, "local-server", "windows", "control.ps1")
+    : path.join(dirname, "..", "..", "local-server", "windows", "control.ps1");
+}
+
+function runServiceControl(action: string) {
+  const allowed = new Set(["start", "stop", "restart", "status"]);
+  if (desktopRuntime.mode !== "local-authority" || !allowed.has(action)) throw new Error("عملية تحكم غير مسموحة");
+  const powershell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return new Promise<unknown>((resolve, reject) => {
+    execFile(powershell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", windowsControlPath(), "-Action", action, "-Root", "C:\\AJN-ERP"], { windowsHide: true, timeout: 60_000 }, (error, stdout) => {
+      if (error) return reject(new Error(`تعذر تنفيذ تحكم الخدمة: ${error.message}`));
+      try { resolve(JSON.parse(stdout.trim())); }
+      catch { reject(new Error("استجابة تحكم الخدمة غير صالحة")); }
+    });
+  });
 }
 
 function preloadPath() { return path.join(dirname, "preload.cjs"); }
@@ -146,7 +169,7 @@ function installMenu() {
       label: "AJN",
       submenu: [
         { label: "تحديث الصفحة", accelerator: "CmdOrCtrl+R", click: () => mainWindow?.reload() },
-        { label: "مزامنة الآن", accelerator: "CmdOrCtrl+Shift+S", click: () => void syncManager?.syncNow() },
+        { label: "مزامنة الآن", accelerator: "CmdOrCtrl+Shift+S", enabled: desktopRuntime.mode === "cloud-client", click: () => void syncManager?.syncNow() },
         { label: "ملء الشاشة", accelerator: "F11", click: () => mainWindow?.setFullScreen(!mainWindow.isFullScreen()) },
         { type: "separator" },
         ...(isDevelopment ? [{ label: "أدوات المطور", accelerator: "F12", click: () => mainWindow?.webContents.toggleDevTools() } as Electron.MenuItemConstructorOptions] : []),
@@ -165,7 +188,17 @@ function paperOptions(settings: DesktopSettings): WebContentsPrintOptions["pageS
 }
 
 function registerIpc() {
-  ipcMain.handle("desktop:info", () => ({ version: app.getVersion(), platform: process.platform, packaged: app.isPackaged, appUrl }));
+  ipcMain.handle("desktop:info", () => ({ version: app.getVersion(), platform: process.platform, packaged: app.isPackaged, appUrl, runtimeMode: desktopRuntime.mode }));
+  ipcMain.handle("desktop:service-control", (_event, action: string) => runServiceControl(action));
+  ipcMain.handle("desktop:queue-cutover", () => database
+    ? evaluateQueueCutover(database.listForCutover(), database.getMeta("queue_reconciled_at"))
+    : null);
+  ipcMain.handle("desktop:confirm-queue-reconciliation", (_event, confirmation: string) => {
+    if (!database || desktopRuntime.mode !== "cloud-client" || confirmation !== "RECONCILE_LOCAL_AUTHORITY")
+      throw new Error("تعذر تسجيل مصالحة الطابور");
+    database.setMeta("queue_reconciled_at", new Date().toISOString());
+    return evaluateQueueCutover(database.listForCutover(), database.getMeta("queue_reconciled_at"));
+  });
   ipcMain.handle("desktop:sync-state", () => syncManager?.state());
   ipcMain.handle("desktop:list-operations", () => database?.listOperations() ?? []);
   ipcMain.handle("desktop:sync-now", () => syncManager?.syncNow());
@@ -195,7 +228,7 @@ function registerIpc() {
     else mainWindow.reload();
   });
   ipcMain.handle("desktop:check-updates", async () => {
-    if (!app.isPackaged || process.env.AJN_UPDATE_ENABLED !== "1") return { enabled: false, message: "التحديث التلقائي جاهز لكنه غير مفعّل" };
+    if (desktopRuntime.mode === "local-authority" || !app.isPackaged || process.env.AJN_UPDATE_ENABLED !== "1") return { enabled: false, message: "التحديث التلقائي غير مفعّل؛ استخدم حزمة تحديث محلية موثوقة" };
     const result = await autoUpdater.checkForUpdates();
     return { enabled: true, version: result?.updateInfo.version ?? null };
   });
@@ -236,7 +269,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.whenReady().then(async () => {
-    app.setAppUserModelId("com.ajn.erp.desktop");
+    app.setAppUserModelId(packagedLocalUrl ? "com.ajn.erp.desktop.local" : "com.ajn.erp.desktop");
     nativeTheme.themeSource = "dark";
     const desktopSession = session.fromPartition(partitionName);
     desktopSession.setPermissionRequestHandler((_webContents, permission, callback) => callback(permission === "notifications"));
@@ -245,7 +278,18 @@ if (!app.requestSingleInstanceLock()) {
       callback({ requestHeaders: details.requestHeaders });
     });
     database = new LocalDatabase();
-    syncManager = new SyncManager(database, desktopSession, () => mainWindow?.webContents ?? null, allowedOrigin);
+    const cutover = evaluateQueueCutover(database.listForCutover(), database.getMeta("queue_reconciled_at"));
+    if (desktopRuntime.mode === "local-authority" && !cutover.allowed) {
+      dialog.showErrorBox(
+        "تعذر تفعيل السيرفر المحلي",
+        `يوجد ${cutover.pendingFinancial} عملية مالية غير مسوّاة في طابور Electron القديم.\nالأنواع: ${cutover.entityTypes.join("، ")}\nشغّل وضع cloud-client وراجع العمليات ثم سجّل المصالحة قبل التحويل. لم يتم حذف أو إرسال أي عملية.`,
+      );
+      database.close();
+      database = null;
+      app.quit();
+      return;
+    }
+    syncManager = new SyncManager(database, desktopSession, () => mainWindow?.webContents ?? null, allowedOrigin, desktopRuntime.mode);
     registerIpc();
     installMenu();
     configureUpdater();

@@ -1,11 +1,14 @@
 import PDFDocument from "pdfkit";
 import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { z } from "zod/v4";
 import { db, settingsTable } from "@workspace/db";
 import { formatIraqiPhone } from "@/lib/phone";
 import { formatCurrency, formatMoney } from "@/lib/money";
+import { getAjnRuntimeConfig } from "@/server/local-runtime";
+import { createStorageProvider, createSupabaseStorageProvider } from "@/server/storage";
 
 export const TELEGRAM_EVENT_KEYS = [
   "storeOrder",
@@ -563,6 +566,20 @@ async function savePdfToStorage(
   folder: string,
   filename: string,
 ): Promise<string | null> {
+  const runtime = getAjnRuntimeConfig();
+  if (runtime.mode === "local") {
+    const stored = await createStorageProvider(runtime).put({
+      category: "documents",
+      originalName: sanitizeFilename(filename),
+      mime: "application/pdf",
+      bytes: pdf,
+      checksum: createHash("sha256").update(pdf).digest("hex"),
+      actor: { id: 0, isAdmin: true, permissions: ["storage.admin"] },
+      access: { visibility: "private", ownerId: null },
+      metadata: { source: "telegram-order-pdf", legacyFolder: folder },
+    });
+    return stored.ref;
+  }
   const storageUrl = (
     process.env.NEXT_PUBLIC_SUPABASE_URL ||
     process.env.SUPABASE_URL ||
@@ -573,19 +590,14 @@ async function savePdfToStorage(
   if (!storageUrl || !serviceKey) return null;
   const objectPath = `${folder}/${new Date().toISOString().slice(0, 10)}/${sanitizeFilename(filename)}`;
   try {
-    const response = await fetch(
-      `${storageUrl}/storage/v1/object/${bucket}/${objectPath}`,
-      {
-        method: "POST",
-        headers: {
-          apikey: serviceKey,
-          authorization: `Bearer ${serviceKey}`,
-          "content-type": "application/pdf",
-          "x-upsert": "true",
-        },
-        body: new Uint8Array(pdf),
-      },
-    );
+    const cloudStorage = createSupabaseStorageProvider(runtime);
+    const response = await cloudStorage.uploadObject({
+      bucket,
+      path: objectPath,
+      mime: "application/pdf",
+      bytes: pdf,
+      upsert: true,
+    });
     if (!response.ok) {
       console.warn("order PDF storage upload failed", {
         folder,
@@ -593,7 +605,7 @@ async function savePdfToStorage(
       });
       return null;
     }
-    return `${storageUrl}/storage/v1/object/public/${bucket}/${objectPath}`;
+    return cloudStorage.publicObjectUrl(bucket, objectPath);
   } catch (error) {
     console.warn("order PDF storage upload failed", {
       folder,

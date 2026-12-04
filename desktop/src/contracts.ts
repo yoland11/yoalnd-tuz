@@ -1,4 +1,13 @@
 export type SyncStatus = "pending_sync" | "syncing" | "synced" | "failed" | "conflict";
+export type DesktopRuntimeMode = "cloud-client" | "local-authority";
+
+export type QueueCutoverStatus = {
+  allowed: boolean;
+  totalUnresolved: number;
+  pendingFinancial: number;
+  entityTypes: string[];
+  reconciledAt: string | null;
+};
 
 export type DesktopRequest = {
   url: string;
