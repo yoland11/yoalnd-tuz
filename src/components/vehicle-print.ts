@@ -8,6 +8,7 @@ import { buildBrandedReceiptHtml, type BrandedReceiptDoc, type BrandedReceiptSiz
 import type { ReceiptBrand } from "@/lib/receipt-brand";
 import { formatCurrency } from "@/lib/money";
 import { clean, displayDate, esc } from "@/components/booking-thermal-receipt";
+import { activeMonths, type FleetReport } from "@/lib/vehicle-fleet-report";
 
 const printedAt = () => new Intl.DateTimeFormat("en-CA", { dateStyle: "short", timeStyle: "short" }).format(new Date());
 const monthText = (month: string | null | undefined) => (month ? month.replace("-", " / ") : "");
@@ -141,5 +142,85 @@ export function buildVehicleMonthReportHtml(data: VehicleMonthReportData) {
     ${data.payouts.length ? `<table class="report-table"><thead><tr><th>التاريخ</th><th>رقم الحركة</th><th>المبلغ</th><th>الحالة</th></tr></thead><tbody>${payouts}</tbody></table>` : `<div class="empty">لم يُصرف شيء عن هذا الشهر.</div>`}` : ""}
     <section class="signs"><div>المحاسب</div><div>${partner ? "الشريك" : "السائق"}</div><div>المدير</div></section>
     <footer class="report-footer">مجموعة علي جان نهاد — تقرير ${esc(data.vehicleName)} لشهر ${esc(monthText(data.month))}</footer>
+  </main></body></html>`;
+}
+
+const SOURCE_LABEL: Record<string, string> = { kosha: "حجز كوشة", service: "حجز خدمات", trip: "نقل مستقل" };
+
+/**
+ * A4 «تقرير المركبات»: every vehicle's trips, income, expenses, net and partner
+ * split for the chosen months, then the fleet's months, expense types and drivers.
+ * `details` adds the full trip and expense logs.
+ */
+export function buildFleetReportHtml(report: FleetReport, options: { details: boolean }) {
+  const period = report.from === report.to ? monthText(report.from) : `${monthText(report.from)} — ${monthText(report.to)}`;
+  const t = report.totals;
+  const hasPartner = report.vehicles.some((row) => row.partner);
+  const stat = (label: string, value: string) => `<div class="report-stat">${esc(label)}<strong class="num">${esc(value)}</strong></div>`;
+  const signed = (value: number) => `<span class="num money${value < 0 ? " neg" : ""}">${esc(formatCurrency(value))}</span>`;
+  const vehicleRows = report.vehicles.map((row) => `<tr>
+      <td><b>${esc(row.name)}</b>${row.plateNumber ? ` <small class="num">${esc(row.plateNumber)}</small>` : ""}${row.partner ? `<br><small>الشريك: ${esc(row.partner.name)} (${esc(percent(row.partner.shareBasisPoints))}${row.partner.changed ? "، تغيّرت بالفترة" : ""})</small>` : ""}</td>
+      <td class="num">${row.tripCount}</td>
+      <td>${signed(row.income)}${row.unallocatedTrips ? `<br><small>+ ${row.unallocatedTrips} غير موزّع</small>` : ""}</td>
+      <td>${signed(row.expenses)}</td>
+      <td><b>${signed(row.net)}</b></td>
+      ${hasPartner ? `<td>${row.partner ? signed(row.partner.share) : "—"}</td><td>${signed(row.companyShare)}</td><td>${row.partner ? signed(row.partner.remaining) : "—"}</td>` : ""}
+    </tr>`).join("");
+  const months = activeMonths(report.monthly);
+  const monthRows = months.map((row) => `<tr><td class="num">${esc(monthText(row.month))}</td><td class="num">${row.tripCount}</td><td>${signed(row.income)}</td><td>${signed(row.expenses)}</td><td><b>${signed(row.net)}</b></td>${hasPartner ? `<td>${signed(row.partnerShare)}</td><td>${signed(row.companyShare)}</td>` : ""}</tr>`).join("");
+  const categoryRows = report.categories.map((row) => `<tr><td>${esc(row.label)}</td><td class="num">${row.count}</td><td>${signed(row.amount)}</td><td class="num">${t.expenses > 0 ? `${Math.round((row.amount / t.expenses) * 100)}%` : "—"}</td></tr>`).join("");
+  const driverRows = report.drivers.map((row) => `<tr><td>${esc(row.name)}</td><td class="num">${row.tripCount}</td><td>${esc(row.vehicles.join("، "))}</td></tr>`).join("");
+  const tripRows = report.trips.map((row) => `<tr><td class="num">${esc(displayDate(row.date) || "—")}</td><td>${esc(row.vehicleName)}</td><td class="num">${esc(row.number)} <small>${esc(SOURCE_LABEL[row.source] ?? "")}</small></td><td>${esc(row.customer || "—")}</td><td>${esc(row.driver || "—")}</td><td>${row.fee == null ? "<small>أجرة كلية لعدة سيارات</small>" : signed(row.fee)}</td></tr>`).join("");
+  const expenseRows = report.expenses.map((row) => `<tr${row.counted ? "" : ' class="muted"'}><td class="num">${esc(displayDate(row.date))}</td><td>${esc(row.vehicleName)}</td><td>${esc(row.type)}</td><td>${esc(row.description || row.bookingNo || "—")}</td><td>${signed(row.amount)}</td><td>${esc(row.counted ? "محسوب" : `${STATUS[row.status] ?? row.status} — غير محسوب`)}</td></tr>`).join("");
+  const empty = (text: string) => `<div class="empty">${esc(text)}</div>`;
+  return `<!doctype html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>تقرير المركبات — ${esc(period)}</title><style>${sheetReportCss("a4")}
+    h2 { font-size: 14px; margin: 16px 0 6px; break-after: avoid; page-break-after: avoid; }
+    .num { font-variant-numeric: tabular-nums; }
+    .neg { font-weight: 800; }
+    .money, .report-table td.num { white-space: nowrap; }
+    .report-table.fleet { font-size: 10px; }
+    .report-table.fleet th, .report-table.fleet td { padding: 5px 4px; }
+    .report-table { font-size: 11px; }
+    .report-table thead { display: table-header-group; }
+    .report-table tr { break-inside: avoid; page-break-inside: avoid; }
+    .report-table tr.muted td { color: #555; }
+    .report-table tfoot td { font-weight: 800; background: #f7f7f7; }
+    .report-table small { font-size: 9.5px; color: #333; }
+    .report-summary.three { grid-template-columns: repeat(3, 1fr); margin-top: 0; }
+    .note { border: 1px dashed #000; padding: 6px 8px; margin: 8px 0; font-size: 11px; }
+    .empty { border: 1px solid #000; padding: 10px; text-align: center; color: #444; }
+    .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: start; }
+    .signs { display: grid; grid-template-columns: repeat(2, 1fr); gap: 60px; margin-top: 46px; break-inside: avoid; }
+    .signs div { border-top: 1px solid #000; padding-top: 6px; text-align: center; font-size: 11px; font-weight: 700; }
+  </style></head><body><main class="report-sheet">
+    <header class="report-head">
+      <div><div class="report-company">مجموعة علي جان نهاد</div><div class="report-title">تقرير المركبات</div></div>
+      <div class="report-meta">الفترة: <b class="num">${esc(period)}</b><br>عدد السيارات: <b class="num">${t.vehicleCount}</b><br>تاريخ الطباعة: <span class="num">${esc(printedAt())}</span></div>
+    </header>
+    <section class="report-summary">
+      ${stat("عدد الرحلات", String(t.tripCount))}
+      ${stat("دخل النقل", formatCurrency(t.income))}
+      ${stat("مصاريف السيارات", formatCurrency(t.expenses))}
+      ${stat("الصافي", formatCurrency(t.net))}
+    </section>
+    ${hasPartner ? `<section class="report-summary three">
+      ${stat("حصة الشركاء", formatCurrency(t.partnerShare))}
+      ${stat("حصة الشركة", formatCurrency(t.companyShare))}
+      ${stat("الباقي للشركاء عن الفترة", formatCurrency(t.partnerRemaining))}
+    </section>` : ""}
+    ${t.unallocatedTrips ? `<p class="note">${t.unallocatedTrips} حجز بأجرة كلية لعدة سيارات، أجرته غير محسوبة بدخل أي سيارة.</p>` : ""}
+    ${t.pendingExpenses ? `<p class="note">${t.pendingExpenses} مصروف بانتظار الموافقة، غير محسوب بالمصاريف.</p>` : ""}
+    <h2>السيارات</h2>
+    ${report.vehicles.length ? `<table class="report-table fleet"><thead><tr><th>السيارة</th><th>الرحلات</th><th>دخل النقل</th><th>المصاريف</th><th>الصافي</th>${hasPartner ? "<th>حصة الشريك</th><th>حصة الشركة</th><th>الباقي للشريك</th>" : ""}</tr></thead><tbody>${vehicleRows}</tbody>
+      <tfoot><tr><td>المجموع</td><td class="num">${t.tripCount}</td><td>${signed(t.income)}</td><td>${signed(t.expenses)}</td><td>${signed(t.net)}</td>${hasPartner ? `<td>${signed(t.partnerShare)}</td><td>${signed(t.companyShare)}</td><td>${signed(t.partnerRemaining)}</td>` : ""}</tr></tfoot></table>` : empty("لا توجد سيارات.")}
+    ${months.length > 1 ? `<h2>حسب الشهر</h2><table class="report-table"><thead><tr><th>الشهر</th><th>الرحلات</th><th>دخل النقل</th><th>المصاريف</th><th>الصافي</th>${hasPartner ? "<th>حصة الشركاء</th><th>حصة الشركة</th>" : ""}</tr></thead><tbody>${monthRows}</tbody></table>` : ""}
+    <section class="pair">
+      <div><h2>المصاريف حسب النوع</h2>${report.categories.length ? `<table class="report-table"><thead><tr><th>النوع</th><th>العدد</th><th>المبلغ</th><th>النسبة</th></tr></thead><tbody>${categoryRows}</tbody></table>` : empty("لا توجد مصاريف منفذة بهذه الفترة.")}</div>
+      <div><h2>السائقون</h2>${report.drivers.length ? `<table class="report-table"><thead><tr><th>السائق</th><th>الرحلات</th><th>السيارات</th></tr></thead><tbody>${driverRows}</tbody></table>` : empty("لا توجد رحلات بهذه الفترة.")}</div>
+    </section>
+    ${options.details ? `<h2>سجل الرحلات</h2>${report.trips.length ? `<table class="report-table"><thead><tr><th>التاريخ</th><th>السيارة</th><th>الرقم</th><th>الزبون</th><th>السائق</th><th>الأجرة</th></tr></thead><tbody>${tripRows}</tbody></table>` : empty("لا توجد رحلات بهذه الفترة.")}
+    <h2>سجل المصاريف</h2>${report.expenses.length ? `<table class="report-table"><thead><tr><th>التاريخ</th><th>السيارة</th><th>النوع</th><th>ملاحظة</th><th>المبلغ</th><th>الحالة</th></tr></thead><tbody>${expenseRows}</tbody></table>` : empty("لا توجد مصاريف بهذه الفترة.")}` : ""}
+    <section class="signs"><div>المحاسب</div><div>المدير</div></section>
+    <footer class="report-footer">مجموعة علي جان نهاد — تقرير المركبات للفترة ${esc(period)}</footer>
   </main></body></html>`;
 }

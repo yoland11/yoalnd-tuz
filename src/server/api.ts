@@ -76,6 +76,7 @@ import { reconcilePaymentState } from "./payment-state";
 import { readTransportReceipt,projectVehicleTransportBooking } from "./booking-transport-receipt";
 import { readVehicleTransportPlans,addPlanVehicleStats,assertPlanFitsPartnershipLedger,type VehicleTransportFinancialTrip } from "./vehicle-transport-plans";
 import { PartnerShareError, assertPayoutFits, buildPartnerMonths, isMonth, lastDayOfMonth, monthRange, partnerBalance, percentToBasisPoints, settleMonths, termForMonth, toFils, fromFils, type PartnerTerm, type PayoutSlice } from "@/lib/vehicle-partner-share";
+import { buildFleetReport, fleetReportMonths, FleetReportError, type FleetVehicleInput } from "@/lib/vehicle-fleet-report";
 import { normalizeTransportReceiptSettings,DEFAULT_TRANSPORT_RECEIPT_SETTINGS } from "@/lib/transport-receipt";
 import { executedTransportRevenue, serviceOrderTransportation, transportTotalDelta } from "@/lib/booking-transport";
 import { bookingAssetInvoiceLines, bookingProductInvoiceLines, buildServiceBookingInvoice, INVOICE_GROUPS } from "@/lib/booking-invoice-lines";
@@ -24966,6 +24967,53 @@ async function handleEnterpriseAdmin(
       maintenance: maintenance.map((row) => ({ ...row, cost: money(row.cost) })),
       odometerHistory,
     });
+  }
+
+  // «تقرير المركبات»: every vehicle's trips, expenses, net and partner split for a
+  // month range. Reads each vehicle's own report, so the numbers match its page.
+  if (section === "vehicles" && parts[1] === "fleet-report" && !parts[2] && method === "GET") {
+    const from = req.nextUrl.searchParams.get("from")?.trim() ?? "";
+    const to = req.nextUrl.searchParams.get("to")?.trim() || from;
+    let months: string[];
+    try { months = fleetReportMonths(from, to); }
+    catch (cause) {
+      if (cause instanceof FleetReportError || cause instanceof PartnerShareError) return error(cause.message, cause.status, { code: "VALIDATION_ERROR" });
+      throw cause;
+    }
+    const vehicles = await db.query.fleetVehiclesTable.findMany({ orderBy: [asc(fleetVehiclesTable.name), asc(fleetVehiclesTable.id)] });
+    const partnerVehicleIds = new Set<number>();
+    if (await vehiclePartnersReady()) {
+      const result: any = await db.execute(sql`select distinct vehicle_id from vehicle_partners`);
+      if (!Array.isArray(result?.rows)) throw new Error("Invalid vehicle partners response");
+      for (const row of result.rows) partnerVehicleIds.add(Number(row.vehicle_id));
+    }
+    const inputs: FleetVehicleInput[] = [];
+    // One vehicle at a time: each report is several reads and the pool may be small.
+    for (const vehicle of vehicles) {
+      let reports: Array<Awaited<ReturnType<typeof vehicleFinancialReport>>>;
+      try {
+        reports = [await vehicleFinancialReport(vehicle, `${from}-01`, lastDayOfMonth(to))];
+      } catch (cause) {
+        // A busy range is read month by month instead of failing the whole report.
+        if (!(cause instanceof TransportPlanError) || months.length === 1) throw cause;
+        reports = [];
+        for (const month of months) reports.push(await vehicleFinancialReport(vehicle, `${month}-01`, lastDayOfMonth(month)));
+      }
+      let partner: FleetVehicleInput["partner"] = null;
+      if (partnerVehicleIds.has(vehicle.id)) {
+        const state = await vehiclePartnerState(vehicle);
+        partner = { terms: state.terms, payouts: state.months.map((month) => ({ month: month.month, paid: month.paid, pending: month.pending })) };
+      }
+      inputs.push({
+        vehicle: { id: vehicle.id, name: vehicle.name, plateNumber: vehicle.plateNumber ?? null, status: vehicle.status, isActive: vehicle.isActive },
+        trips: reports.flatMap((report) => report.trips),
+        expenses: reports.flatMap((report) => report.expenses),
+        partner,
+      });
+    }
+    const response = json({ ...buildFleetReport({ from, to, vehicles: inputs }), generatedAt: new Date().toISOString() });
+    response.headers.set("Cache-Control", "private, no-store");
+    return response;
   }
 
   // «إضافة نقل»: a standalone transport job on a vehicle, its fee collection and cancellation (0137).
