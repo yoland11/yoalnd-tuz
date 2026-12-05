@@ -1,13 +1,13 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useSearch } from "wouter";
-import { ArrowRight, Car, ChevronLeft, ChevronRight, Loader2, Printer, TriangleAlert } from "lucide-react";
+import { ArrowRight, Car, ChevronDown, ChevronLeft, ChevronRight, Loader2, Printer, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { DateField } from "@/components/ui/date-field";
 import { usePrint } from "@/components/print/print-provider";
-import { buildFleetReportHtml } from "@/components/vehicle-print";
+import { buildFleetReportHtml, buildFleetSummaryReceiptHtml } from "@/components/vehicle-print";
 import { basisPointsLabel, nextMonth } from "@/lib/vehicle-partner-share";
-import { activeMonths, FLEET_REPORT_MAX_MONTHS, type FleetReport } from "@/lib/vehicle-fleet-report";
+import { activeMonths, FLEET_REPORT_MAX_MONTHS, groupFeeBookingsCount, pendingExpensesCount, tripsCount, vehiclesCount, type FleetReport } from "@/lib/vehicle-fleet-report";
 import { adminFetch, apiErrorMessage, formatCurrency } from "./_lib";
 
 type Mode = "month" | "year" | "range";
@@ -22,6 +22,7 @@ const MODES: Array<{ value: Mode; label: string }> = [
 const SOURCE_LABEL: Record<string, string> = { kosha: "كوشة", service: "خدمات", trip: "نقل مستقل" };
 const EXPENSE_STATUS: Record<string, string> = { executed: "منفذ", pending: "بانتظار الموافقة", rejected: "مرفوض", reversed: "معكوس", partially_reversed: "معكوس جزئياً", cancelled: "ملغي" };
 const LOG_PAGE = 100;
+const DETAILS_KEY = "ajn.vehicles.fleet-report.details";
 
 function baghdadMonth() {
   const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Baghdad", year: "numeric", month: "2-digit" }).formatToParts(new Date());
@@ -95,26 +96,43 @@ function PeriodPicker({ period, thisMonth, onChange }: { period: Period; thisMon
   </div>;
 }
 
-function Summary({ report, busy }: { report: FleetReport; busy: boolean }) {
+/** The answer to «اشكد ربح»: income − expenses = profit, then who gets it. */
+function ProfitSummary({ report, busy }: { report: FleetReport; busy: boolean }) {
   const t = report.totals;
+  const loss = t.net < 0;
   const hasPartner = report.vehicles.some((row) => row.partner);
-  const cell = (label: string, value: React.ReactNode, tone = "") => <div className="bg-card p-3 sm:p-4"><dt className="text-xs text-muted-foreground">{label}</dt><dd className={`mt-1 text-lg font-bold tabular-nums ${tone}`}>{value}</dd></div>;
-  return <section aria-label="مجموع الفترة" aria-busy={busy} className={`space-y-2 transition-opacity duration-150 ${busy ? "opacity-70" : ""}`}>
-    <dl className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-px overflow-hidden rounded-2xl border border-border/50 bg-border/50 sm:grid-cols-4">
-      {cell("الرحلات", t.tripCount)}
-      {cell("دخل النقل", formatCurrency(t.income))}
-      {cell("المصاريف", formatCurrency(t.expenses))}
-      {cell("الصافي", formatCurrency(t.net), t.net < 0 ? "text-destructive" : "")}
-    </dl>
-    {hasPartner ? <dl className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-px overflow-hidden rounded-2xl border border-border/50 bg-border/50 sm:grid-cols-4">
-      {cell("حصة الشركاء", formatCurrency(t.partnerShare), t.partnerShare < 0 ? "text-destructive" : "")}
-      {cell("حصة الشركة", formatCurrency(t.companyShare), t.companyShare < 0 ? "text-destructive" : "")}
-      {cell("انصرف للشركاء", formatCurrency(t.partnerPaid))}
-      {cell("الباقي للشركاء", formatCurrency(t.partnerRemaining), t.partnerRemaining < 0 ? "text-destructive" : "")}
-    </dl> : null}
-    {t.unallocatedTrips ? <p className="flex items-start gap-2 text-xs leading-5 text-amber-800 dark:text-amber-300"><TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />{t.unallocatedTrips} حجز بأجرة كلية لعدة سيارات ما محسوب بدخل أي سيارة. افتح الحجز وحدد أجرة كل رحلة.</p> : null}
-    {t.pendingExpenses ? <p className="flex items-start gap-2 text-xs leading-5 text-amber-800 dark:text-amber-300"><TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />{t.pendingExpenses} مصروف بانتظار الموافقة، ما ينحسب بالمصاريف إلا بعد التنفيذ.</p> : null}
-    {hasPartner && t.partnerPending ? <p className="text-xs text-muted-foreground">طلبات صرف للشركاء بانتظار الموافقة: <b className="tabular-nums">{formatCurrency(t.partnerPending)}</b></p> : null}
+  const operator = (sign: string) => <span aria-hidden="true" className="hidden select-none text-center text-2xl font-light text-muted-foreground sm:block">{sign}</span>;
+  return <section aria-labelledby="fleet-summary" aria-busy={busy} className={`rounded-2xl border border-border/40 bg-card p-4 shadow-sm transition-opacity duration-150 sm:p-5 ${busy ? "opacity-70" : ""}`}>
+    <header className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+      <h2 id="fleet-summary" className="font-bold">الملخص الكلي</h2>
+      <p className="text-xs text-muted-foreground tabular-nums">{vehiclesCount(t.vehicleCount)} · {tripsCount(t.tripCount)}</p>
+    </header>
+    <div className="mt-4 grid gap-y-2 sm:grid-cols-[minmax(0,1fr)_2rem_minmax(0,1fr)_2rem_minmax(0,1.3fr)] sm:items-center">
+      <dl className="flex items-baseline justify-between gap-3 sm:block">
+        <dt className="text-sm text-muted-foreground">دخل النقل</dt>
+        <dd className="whitespace-nowrap text-lg font-semibold tabular-nums sm:mt-1 sm:text-2xl">{formatCurrency(t.income)}</dd>
+      </dl>
+      {operator("−")}
+      <dl className="flex items-baseline justify-between gap-3 sm:block">
+        <dt className="text-sm text-muted-foreground">المصاريف</dt>
+        <dd className="whitespace-nowrap text-lg font-semibold tabular-nums sm:mt-1 sm:text-2xl"><span aria-hidden="true" className="text-muted-foreground sm:hidden">− </span>{formatCurrency(t.expenses)}</dd>
+      </dl>
+      {operator("=")}
+      <div className={`mt-2 rounded-xl border p-3 sm:mt-0 sm:p-4 ${loss ? "border-destructive/30 bg-destructive/5" : "border-emerald-600/20 bg-emerald-50 dark:border-emerald-400/20 dark:bg-emerald-500/10"}`}>
+        <dl className="flex items-baseline justify-between gap-3 sm:block">
+          <dt className={`text-sm font-semibold ${loss ? "text-destructive" : "text-emerald-800 dark:text-emerald-300"}`}>{loss ? "الخسارة" : "الربح"}</dt>
+          <dd className={`whitespace-nowrap text-2xl font-bold tabular-nums sm:mt-1 sm:text-3xl ${loss ? "text-destructive" : "text-emerald-700 dark:text-emerald-300"}`}>{formatCurrency(Math.abs(t.net))}</dd>
+        </dl>
+        {hasPartner ? <dl className="mt-2 flex flex-wrap gap-x-4 gap-y-1 border-t border-current/10 pt-2 text-sm">
+          <div className="flex gap-1.5"><dt className="text-muted-foreground">للشركة</dt><dd className="font-semibold">{money(t.companyShare)}</dd></div>
+          <div className="flex gap-1.5"><dt className="text-muted-foreground">للشركاء</dt><dd className="font-semibold">{money(t.partnerShare)}</dd></div>
+        </dl> : null}
+      </div>
+    </div>
+    {t.unallocatedTrips || t.pendingExpenses ? <div className="mt-3 space-y-1">
+      {t.unallocatedTrips ? <p className="flex items-start gap-2 text-xs leading-5 text-amber-800 dark:text-amber-300"><TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />{groupFeeBookingsCount(t.unallocatedTrips)} بأجرة كلية لعدة سيارات: الأجرة خارج الدخل لحد ما تحدد أجرة كل رحلة من الحجز.</p> : null}
+      {t.pendingExpenses ? <p className="flex items-start gap-2 text-xs leading-5 text-amber-800 dark:text-amber-300"><TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />{pendingExpensesCount(t.pendingExpenses)} بانتظار الموافقة: المصروف ينحسب بعد التنفيذ فقط.</p> : null}
+    </div> : null}
   </section>;
 }
 
@@ -124,7 +142,7 @@ function VehicleRows({ report }: { report: FleetReport }) {
   const t = report.totals;
   const partnerNote = (row: FleetReport["vehicles"][number]) => row.partner ? <span className="block text-xs text-muted-foreground">الشريك {row.partner.name} · {basisPointsLabel(row.partner.shareBasisPoints)}{row.partner.changed ? " · تغيّرت خلال الفترة" : ""}</span> : null;
   return <Card aria-labelledby="fleet-vehicles">
-    <header className="flex items-baseline justify-between gap-3 px-4 pt-4"><h2 id="fleet-vehicles" className="font-bold">السيارات</h2><span className="text-xs text-muted-foreground tabular-nums">{report.vehicles.length} سيارة</span></header>
+    <header className="flex items-baseline justify-between gap-3 px-4 pt-4"><h2 id="fleet-vehicles" className="font-bold">السيارات</h2><span className="text-xs text-muted-foreground tabular-nums">{vehiclesCount(report.vehicles.length)}</span></header>
     {!report.vehicles.length ? <p className="px-4 py-10 text-center text-sm text-muted-foreground">لا توجد سيارات. أضف سيارة من صفحة المركبات.</p> : <>
       <div className="mt-3 hidden overflow-x-auto sm:block">
         <table className="w-full min-w-[760px] text-right text-sm">
@@ -157,6 +175,11 @@ function VehicleRows({ report }: { report: FleetReport }) {
           {row.partner ? <><div className="flex justify-between gap-2"><dt className="text-muted-foreground">الشريك</dt><dd>{money(row.partner.share)}</dd></div><div className="flex justify-between gap-2"><dt className="text-muted-foreground">الشركة</dt><dd>{money(row.companyShare)}</dd></div></> : null}
         </dl>
       </li>)}</ul>
+      {hasPartner ? <dl aria-label="صرف حصص الشركاء" className="flex flex-wrap gap-x-5 gap-y-1 border-t border-border/30 px-4 py-3 text-xs">
+        <div className="flex gap-1.5"><dt className="text-muted-foreground">انصرف للشركاء</dt><dd className="font-semibold">{money(t.partnerPaid)}</dd></div>
+        {t.partnerPending ? <div className="flex gap-1.5"><dt className="text-muted-foreground">طلبات صرف بانتظار الموافقة</dt><dd className="font-semibold">{money(t.partnerPending)}</dd></div> : null}
+        <div className="flex gap-1.5"><dt className="text-muted-foreground">الباقي للشركاء</dt><dd className="font-semibold">{money(t.partnerRemaining)}</dd></div>
+      </dl> : null}
     </>}
   </Card>;
 }
@@ -235,8 +258,12 @@ export default function VehicleFleetReport() {
   const period = useMemo(() => readPeriod(search, thisMonth), [search, thisMonth]);
   const [rangeMode, setRangeMode] = useState(period.mode === "range");
   const shown: Period = rangeMode && period.mode !== "range" ? { ...period, mode: "range" } : period;
-  const [details, setDetails] = useState<boolean | null>(null);
-  const withDetails = details ?? period.from === period.to;
+  const [logs, setLogs] = useState<boolean | null>(null);
+  const withLogs = logs ?? period.from === period.to;
+  // Short by default: the overall summary; the rest opens on request and is remembered.
+  const [showDetails, setShowDetails] = useState(false);
+  useEffect(() => { try { setShowDetails(window.localStorage.getItem(DETAILS_KEY) === "1"); } catch { /* private mode: stay short */ } }, []);
+  const toggleDetails = () => setShowDetails((current) => { const next = !current; try { window.localStorage.setItem(DETAILS_KEY, next ? "1" : "0"); } catch { /* not remembered */ } return next; });
   const { print } = usePrint();
   const report = useQuery<FleetReport & { generatedAt: string }>({
     queryKey: ["admin", "vehicles", "fleet-report", period.from, period.to],
@@ -254,7 +281,15 @@ export default function VehicleFleetReport() {
   const stale = Boolean(data && (data.from !== period.from || data.to !== period.to));
   const printReport = () => {
     if (!data || stale) return;
-    print({ documentLabel: `تقرير المركبات — ${periodText}`, formats: [{ id: "a4", buildHtml: () => buildFleetReportHtml(data, { details: withDetails }) }] });
+    print({
+      documentLabel: `تقرير المركبات — ${periodText}`,
+      defaultFormat: showDetails ? "a4" : "a5",
+      formats: [
+        { id: "a5", buildHtml: () => buildFleetSummaryReceiptHtml(data, "a5"), sublabel: "الملخص + صورة واتساب", imageName: `ملخص أرباح السيارات ${data.from === data.to ? data.from : `${data.from} - ${data.to}`}` },
+        { id: "a4", buildHtml: () => buildFleetReportHtml(data, { details: withLogs }), sublabel: withLogs ? "التقرير الكامل + السجلات" : "التقرير الكامل" },
+        { id: "thermal80", buildHtml: () => buildFleetSummaryReceiptHtml(data, "80mm"), sublabel: "ملخص حراري" },
+      ],
+    });
   };
 
   return <div dir="rtl" className="mx-auto max-w-6xl space-y-5 p-4 lg:p-6">
@@ -262,11 +297,11 @@ export default function VehicleFleetReport() {
       <div className="min-w-0">
         <Button variant="ghost" size="sm" className="-ms-2 mb-0.5 h-7 gap-1 px-2 text-muted-foreground" onClick={() => setLocation("/admin/vehicles")}><ArrowRight className="h-4 w-4" />المركبات</Button>
         <h1 className="text-2xl font-bold">تقرير المركبات</h1>
-        <p className="mt-1 text-sm text-muted-foreground">رحلات كل سيارة ودخلها ومصاريفها وصافيها، وحصة الشريك والشركة، للفترة <bdi dir="ltr" className="tabular-nums">{periodText}</bdi>.</p>
+        <p className="mt-1 text-sm text-muted-foreground">ربح كل السيارات للفترة <bdi dir="ltr" className="tabular-nums">{periodText}</bdi>.</p>
       </div>
       <div className="flex flex-wrap items-center gap-3">
-        <label className="flex cursor-pointer items-center gap-2 text-sm text-muted-foreground"><input type="checkbox" checked={withDetails} onChange={(event) => setDetails(event.target.checked)} className="h-4 w-4 accent-primary" />مع سجل الرحلات والمصاريف</label>
-        <Button className="gap-2" disabled={!data || stale || report.isFetching} onClick={printReport}>{report.isFetching ? <Loader2 className="h-4 w-4 animate-spin" /> : <Printer className="h-4 w-4" />}طباعة التقرير</Button>
+        {showDetails ? <label className="flex cursor-pointer items-center gap-2 text-sm text-muted-foreground"><input type="checkbox" checked={withLogs} onChange={(event) => setLogs(event.target.checked)} className="h-4 w-4 accent-primary" />التقرير الكامل مع السجلات</label> : null}
+        <Button className="gap-2" disabled={!data || stale || report.isFetching} onClick={printReport}>{report.isFetching ? <Loader2 className="h-4 w-4 animate-spin" /> : <Printer className="h-4 w-4" />}طباعة</Button>
       </div>
     </header>
 
@@ -275,13 +310,19 @@ export default function VehicleFleetReport() {
     {report.isError ? <Card className="p-4"><p role="alert" className="text-sm text-destructive">تعذر تجهيز تقرير المركبات: {apiErrorMessage(report.error)}</p><Button variant="outline" className="mt-3" onClick={() => void report.refetch()}>إعادة المحاولة</Button></Card> : null}
     {!data ? (report.isLoading ? <Card className="flex items-center gap-2 p-4 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />جاري تجهيز التقرير…</Card> : null) : <>
       {stale && report.isError ? <p className="text-xs text-muted-foreground">المعروض أدناه للفترة السابقة <bdi dir="ltr">{data.from === data.to ? monthText(data.from) : `${monthText(data.from)} — ${monthText(data.to)}`}</bdi>.</p> : null}
-      <Summary report={data} busy={report.isFetching} />
-      {!data.vehicles.length ? <Card className="p-8 text-center"><Car className="mx-auto h-8 w-8 text-muted-foreground" /><p className="mt-3 text-sm text-muted-foreground">لا توجد سيارات بعد.</p><Link href="/admin/vehicles" className="mt-3 inline-flex h-9 items-center rounded-md border border-border/50 px-3 text-sm hover:border-primary/50">إضافة سيارة من صفحة المركبات</Link></Card> : <div className={`space-y-5 transition-opacity duration-150 ${report.isFetching ? "opacity-70" : ""}`}>
-        <VehicleRows report={data} />
-        {activeMonths(data.monthly).length > 1 ? <MonthlyTable report={data} /> : null}
-        <Breakdown report={data} />
-        <Logs key={`${data.from}-${data.to}`} report={data} />
-      </div>}
+      <ProfitSummary report={data} busy={report.isFetching} />
+      {!data.vehicles.length ? <Card className="p-8 text-center"><Car className="mx-auto h-8 w-8 text-muted-foreground" /><p className="mt-3 text-sm text-muted-foreground">لا توجد سيارات بعد.</p><Link href="/admin/vehicles" className="mt-3 inline-flex h-9 items-center rounded-md border border-border/50 px-3 text-sm hover:border-primary/50">إضافة سيارة من صفحة المركبات</Link></Card> : <>
+        <Button variant="outline" className="w-full gap-2 sm:w-auto" aria-expanded={showDetails} aria-controls={showDetails ? "fleet-details" : undefined} onClick={toggleDetails}>
+          {showDetails ? "إخفاء التفاصيل" : "عرض التفاصيل"}<span className="text-xs font-normal text-muted-foreground">كل سيارة، الأشهر، المصاريف، السائقين</span>
+          <ChevronDown className={`h-4 w-4 transition-transform duration-200 ease-out motion-reduce:transition-none ${showDetails ? "rotate-180" : ""}`} />
+        </Button>
+        {showDetails ? <div id="fleet-details" className={`space-y-5 transition-opacity duration-150 ${report.isFetching ? "opacity-70" : ""}`}>
+          <VehicleRows report={data} />
+          {activeMonths(data.monthly).length > 1 ? <MonthlyTable report={data} /> : null}
+          <Breakdown report={data} />
+          <Logs key={`${data.from}-${data.to}`} report={data} />
+        </div> : null}
+      </>}
     </>}
   </div>;
 }

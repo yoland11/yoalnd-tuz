@@ -1,8 +1,9 @@
 /** «تقرير المركبات»: fleet totals, partner split, months, drivers — pure arithmetic and route/UI contracts. */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { buildFleetReport, fleetReportMonths, FleetReportError, FLEET_REPORT_MAX_MONTHS, type FleetVehicleInput } from "../src/lib/vehicle-fleet-report";
-import { buildFleetReportHtml } from "../src/components/vehicle-print";
+import { arabicCount, buildFleetReport, fleetReportMonths, FleetReportError, FLEET_REPORT_MAX_MONTHS, tripsCount, vehiclesCount, type FleetVehicleInput } from "../src/lib/vehicle-fleet-report";
+import { buildFleetReportHtml, buildFleetSummaryReceiptHtml } from "../src/components/vehicle-print";
+import { formatCurrency } from "../src/lib/money";
 
 // Period validation.
 assert.deepEqual(fleetReportMonths("2026-11", "2027-01"), ["2026-11", "2026-12", "2027-01"]);
@@ -122,6 +123,25 @@ const escaped = buildFleetReportHtml(buildFleetReport({ from: "2026-11", to: "20
 assert.ok(escaped.includes("&lt;b&gt;x&lt;/b&gt;") && !escaped.includes("<b>x</b>"), "names are escaped in print");
 assert.ok(!buildFleetReportHtml(buildFleetReport({ from: "2026-11", to: "2026-11", vehicles: vehicles.slice(0, 1) }), { details: false }).includes("حصة الشريك"), "no partner columns when no vehicle has a partner");
 
+// Arabic number agreement in the short labels.
+assert.deepEqual([0, 1, 2, 3, 10, 11, 12, 100, 103, 111].map(vehiclesCount), ["0 سيارة", "1 سيارة", "سيارتان", "3 سيارات", "10 سيارات", "11 سيارة", "12 سيارة", "100 سيارة", "103 سيارات", "111 سيارة"]);
+assert.equal(tripsCount(2), "رحلتان");
+assert.equal(arabicCount(5, "مصروف", "مصروفان", "مصاريف"), "5 مصاريف");
+
+// Short overall summary (A5 + WhatsApp image, 80mm): income − expenses = profit, then company/partner shares.
+const summary = buildFleetSummaryReceiptHtml(report, "a5");
+for (const text of ["ملخص أرباح السيارات", "2026 / 10 — 2026 / 12", "دخل النقل", "المصاريف", "الربح", formatCurrency(200000), formatCurrency(33000), formatCurrency(167000), "حصة الشركة", formatCurrency(135000), "حصة الشركاء", formatCurrency(32000)]) assert.ok(summary.includes(text), `summary shows ${text}`);
+assert.ok(!summary.includes("الخسارة"), "a profit is never labelled a loss");
+assert.ok(!summary.includes("كيا A") && !summary.includes("T-30"), "the summary stays short: no per-vehicle rows or logs");
+if (report.totals.unallocatedTrips) assert.ok(summary.includes("بأجرة كلية لعدة سيارات، الأجرة خارج الحساب"), "uncounted group fees are noted");
+if (report.totals.pendingExpenses) assert.ok(summary.includes("بانتظار الموافقة"), "pending expenses are noted");
+const lossSummary = buildFleetSummaryReceiptHtml(loss, "80mm");
+assert.ok(lossSummary.includes("الخسارة") && lossSummary.includes(formatCurrency(10000)) && !lossSummary.includes("الربح"), "a loss is shown as a loss amount, not a negative profit");
+assert.ok(lossSummary.includes(formatCurrency(-5000)), "the company's share of a loss is shown");
+const soloSummary = buildFleetSummaryReceiptHtml(buildFleetReport({ from: "2026-11", to: "2026-11", vehicles: vehicles.slice(0, 1) }), "a5");
+assert.ok(!soloSummary.includes("حصة الشركاء") && !soloSummary.includes("حصة الشركة"), "no share lines when nobody has a partner");
+assert.ok(soloSummary.includes("2026 / 11") && !soloSummary.includes("2026 / 11 — 2026 / 11"), "a single month is named once, not as a range");
+
 // Route contract: one read per vehicle through its own report, never a silent empty report.
 const api = readFileSync("src/server/api.ts", "utf8");
 const routeStart = api.indexOf('if (section === "vehicles" && parts[1] === "fleet-report" && !parts[2] && method === "GET")');
@@ -147,5 +167,14 @@ assert.match(page, /adminFetch\(`\/admin\/enterprise\/vehicles\/fleet-report\?\$
 assert.match(page, /<p role="alert" className="text-sm text-destructive">تعذر تجهيز تقرير المركبات: \{apiErrorMessage\(report\.error\)\}<\/p>/);
 assert.match(page, /disabled=\{!data \|\| stale \|\| report\.isFetching\}/, "a report for another period is never printed");
 assert.doesNotMatch(page, /\.catch\(\s*\(\)\s*=>/);
+// «اشكد ربح»: the overall profit comes first; the detailed tables open only on request.
+assert.ok(page.indexOf("<ProfitSummary report={data}") > 0 && page.indexOf("<ProfitSummary report={data}") < page.indexOf("<VehicleRows report={data}"), "the overall summary is shown before any detail");
+assert.match(page, /const \[showDetails, setShowDetails\] = useState\(false\);/, "details start collapsed");
+assert.match(page, /\{showDetails \? <div id="fleet-details"/, "the detailed tables render only when opened");
+assert.match(page, /aria-expanded=\{showDetails\}/);
+for (const total of ["t.partnerPaid", "t.partnerPending", "t.partnerRemaining"]) assert.ok(page.includes(`{money(${total})}`), `partner payouts stay visible in the details: ${total}`);
+assert.match(page, /\{ id: "a5", buildHtml: \(\) => buildFleetSummaryReceiptHtml\(data, "a5"\)/, "the short summary prints on A5 with a WhatsApp image");
+assert.match(page, /\{ id: "thermal80", buildHtml: \(\) => buildFleetSummaryReceiptHtml\(data, "80mm"\)/);
+assert.match(page, /\{ id: "a4", buildHtml: \(\) => buildFleetReportHtml\(data, \{ details: withLogs \}\)/, "the full A4 report stays available");
 
 console.log("vehicle fleet report: ok");

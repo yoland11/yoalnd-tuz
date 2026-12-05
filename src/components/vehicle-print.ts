@@ -8,7 +8,7 @@ import { buildBrandedReceiptHtml, type BrandedReceiptDoc, type BrandedReceiptSiz
 import type { ReceiptBrand } from "@/lib/receipt-brand";
 import { formatCurrency } from "@/lib/money";
 import { clean, displayDate, esc } from "@/components/booking-thermal-receipt";
-import { activeMonths, type FleetReport } from "@/lib/vehicle-fleet-report";
+import { activeMonths, groupFeeBookingsCount, pendingExpensesCount, type FleetReport } from "@/lib/vehicle-fleet-report";
 
 const printedAt = () => new Intl.DateTimeFormat("en-CA", { dateStyle: "short", timeStyle: "short" }).format(new Date());
 const monthText = (month: string | null | undefined) => (month ? month.replace("-", " / ") : "");
@@ -208,8 +208,8 @@ export function buildFleetReportHtml(report: FleetReport, options: { details: bo
       ${stat("حصة الشركة", formatCurrency(t.companyShare))}
       ${stat("الباقي للشركاء عن الفترة", formatCurrency(t.partnerRemaining))}
     </section>` : ""}
-    ${t.unallocatedTrips ? `<p class="note">${t.unallocatedTrips} حجز بأجرة كلية لعدة سيارات، أجرته غير محسوبة بدخل أي سيارة.</p>` : ""}
-    ${t.pendingExpenses ? `<p class="note">${t.pendingExpenses} مصروف بانتظار الموافقة، غير محسوب بالمصاريف.</p>` : ""}
+    ${t.unallocatedTrips ? `<p class="note">${groupFeeBookingsCount(t.unallocatedTrips)} بأجرة كلية لعدة سيارات، الأجرة خارج دخل السيارات.</p>` : ""}
+    ${t.pendingExpenses ? `<p class="note">${pendingExpensesCount(t.pendingExpenses)} بانتظار الموافقة، خارج المصاريف.</p>` : ""}
     <h2>السيارات</h2>
     ${report.vehicles.length ? `<table class="report-table fleet"><thead><tr><th>السيارة</th><th>الرحلات</th><th>دخل النقل</th><th>المصاريف</th><th>الصافي</th>${hasPartner ? "<th>حصة الشريك</th><th>حصة الشركة</th><th>الباقي للشريك</th>" : ""}</tr></thead><tbody>${vehicleRows}</tbody>
       <tfoot><tr><td>المجموع</td><td class="num">${t.tripCount}</td><td>${signed(t.income)}</td><td>${signed(t.expenses)}</td><td>${signed(t.net)}</td>${hasPartner ? `<td>${signed(t.partnerShare)}</td><td>${signed(t.companyShare)}</td><td>${signed(t.partnerRemaining)}</td>` : ""}</tr></tfoot></table>` : empty("لا توجد سيارات.")}
@@ -223,4 +223,47 @@ export function buildFleetReportHtml(report: FleetReport, options: { details: bo
     <section class="signs"><div>المحاسب</div><div>المدير</div></section>
     <footer class="report-footer">مجموعة علي جان نهاد — تقرير المركبات للفترة ${esc(period)}</footer>
   </main></body></html>`;
+}
+
+const periodText = (from: string, to: string) => (from === to ? monthText(from) : `${monthText(from)} — ${monthText(to)}`);
+
+/**
+ * «ملخص أرباح السيارات»: the fleet's overall result on one short slip — income,
+ * expenses, profit (or loss) and the company/partner split. A5 (with a WhatsApp
+ * image) or a compact 80mm slip; the full A4 report stays separate.
+ */
+export function buildFleetSummaryReceiptHtml(report: FleetReport, size: BrandedReceiptSize, brand?: ReceiptBrand) {
+  const t = report.totals;
+  const period = periodText(report.from, report.to);
+  const loss = t.net < 0;
+  const hasPartner = report.vehicles.some((row) => row.partner);
+  const notes = [
+    t.unallocatedTrips ? `${groupFeeBookingsCount(t.unallocatedTrips)} بأجرة كلية لعدة سيارات، الأجرة خارج الحساب.` : "",
+    t.pendingExpenses ? `${pendingExpensesCount(t.pendingExpenses)} بانتظار الموافقة، خارج الحساب.` : "",
+  ].filter(Boolean).join("\n");
+  return buildBrandedReceiptHtml({
+    documentTitle: `ملخص أرباح السيارات — ${period}`,
+    title: "ملخص أرباح السيارات",
+    icon: "car",
+    facts: [
+      { label: "الفترة", value: period, icon: "calendar", wide: true },
+      { label: "السيارات", value: String(t.vehicleCount), icon: "car" },
+      { label: "الرحلات", value: String(t.tripCount), icon: "truck" },
+    ],
+    totals: [
+      { label: "دخل النقل", value: formatCurrency(t.income) },
+      { label: "المصاريف", value: formatCurrency(t.expenses) },
+      { label: loss ? "الخسارة" : "الربح", value: formatCurrency(Math.abs(t.net)), tone: "due" },
+      ...(hasPartner ? [
+        { label: "حصة الشركة", value: formatCurrency(t.companyShare), tone: "strong" as const },
+        { label: "حصة الشركاء", value: formatCurrency(t.partnerShare) },
+      ] : []),
+    ],
+    totalsNote: `${loss ? "الخسارة" : "الربح"} = دخل النقل − المصاريف المنفذة`,
+    notes: notes || null,
+    signatures: ["المحاسب", "المدير"],
+    hideQr: true,
+    thanks: "ملخص داخلي للإدارة",
+    compact: size !== "a5",
+  }, size, brand);
 }

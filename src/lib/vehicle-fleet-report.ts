@@ -116,6 +116,17 @@ export class FleetReportError extends Error {
 /** The longest range one report may cover. */
 export const FLEET_REPORT_MAX_MONTHS = 24;
 
+/** Short Arabic count with number agreement: «سيارة واحدة» → «1 سيارة», «سيارتان», «3 سيارات», «12 سيارة». */
+export function arabicCount(count: number, one: string, two: string, few: string) {
+  if (count === 2) return two;
+  const lastTwo = Math.abs(count) % 100;
+  return `${count} ${lastTwo >= 3 && lastTwo <= 10 ? few : one}`;
+}
+export const vehiclesCount = (count: number) => arabicCount(count, "سيارة", "سيارتان", "سيارات");
+export const tripsCount = (count: number) => arabicCount(count, "رحلة", "رحلتان", "رحلات");
+export const groupFeeBookingsCount = (count: number) => arabicCount(count, "حجز", "حجزان", "حجوزات");
+export const pendingExpensesCount = (count: number) => arabicCount(count, "مصروف", "مصروفان", "مصاريف");
+
 const EXECUTED = new Set(["executed", "partially_reversed", "reversed"]);
 const NO_DRIVER = "بدون سائق";
 

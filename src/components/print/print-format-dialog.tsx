@@ -165,11 +165,14 @@ function DocumentPreview({
     >
       <div
         style={{
+          position: "relative",
           width: naturalWidth * scale,
           height: frameHeight * scale,
           flex: "0 0 auto",
         }}
       >
+        {/* Pinned to the wrapper's physical top-left and scaled from there, so the
+            shrunken page sits exactly inside the wrapper in RTL and LTR alike. */}
         <iframe
           ref={frameRef}
           title="معاينة الطباعة"
@@ -178,10 +181,13 @@ function DocumentPreview({
           sandbox="allow-same-origin"
           className="rounded-md border border-border bg-white shadow-sm"
           style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
             width: naturalWidth,
             height: frameHeight,
             transform: `scale(${scale})`,
-            transformOrigin: "top center",
+            transformOrigin: "top left",
             border: "1px solid var(--border, #e5e7eb)",
           }}
         />
@@ -207,7 +213,7 @@ function FormatCard({
       onClick={onSelect}
       aria-pressed={active}
       className={cn(
-        "group flex flex-col items-center gap-3 rounded-2xl border-2 p-6 text-center transition-all duration-150",
+        "group flex min-w-0 flex-col items-center gap-3 whitespace-normal rounded-2xl border-2 p-6 text-center transition-all duration-150 max-sm:px-2",
         "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45 focus-visible:ring-offset-2 focus-visible:ring-offset-background",
         "motion-safe:active:scale-[0.97]",
         active
@@ -229,7 +235,7 @@ function FormatCard({
         <span className="text-lg font-extrabold text-foreground">
           {meta.title}
         </span>
-        <span className="text-xs font-semibold text-muted-foreground">
+        <span className="text-xs font-semibold leading-snug text-muted-foreground">
           {format.sublabel ?? meta.sublabel}
         </span>
       </span>
@@ -350,7 +356,7 @@ export function PrintFormatDialog({
     <Dialog open={!!job} onOpenChange={(open) => !open && onClose()}>
       <DialogContent
         dir="rtl"
-        className={cn(step === "preview" ? "max-w-3xl" : "max-w-md")}
+        className={cn(step === "preview" ? "w-[min(calc(100%-2rem),48rem)]" : "max-w-md")}
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -376,7 +382,7 @@ export function PrintFormatDialog({
             ))}
           </div>
         ) : (
-          <div className="space-y-3">
+          <div className="min-w-0 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <span
                 className={cn(
