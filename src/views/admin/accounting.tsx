@@ -1,16 +1,18 @@
 import { Fragment, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { shortBookingNumber } from "@/lib/booking-number";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Plus, Printer, Trash2, FileText, TrendingUp, Receipt, Wallet, Search, Download, FileSpreadsheet, ChevronDown, ChevronUp } from "lucide-react";
+import { Plus, Printer, Trash2, FileText, TrendingUp, Receipt, Wallet, Search, Download, FileSpreadsheet, ChevronDown, ChevronUp, BookOpen, ChartNoAxesCombined, Scale, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { TableTotalsFooter } from "@/components/ui/table-totals-footer";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from "recharts";
-import { adminFetch, apiErrorMessage, formatCurrency, formatMoney } from "./_lib";
+import { adminFetch, apiErrorMessage, formatCurrency, formatMoney, hasPerm, type AdminMe } from "./_lib";
 import { EmptyState } from "./_layout";
 import { formatIraqiPhone, formatIraqiPhoneInput, normalizeIraqiPhone } from "@/lib/phone";
 import { useToast } from "@/hooks/use-toast";
-import { useSearch } from "wouter";
+import { Link, useSearch } from "wouter";
+import { AccountingBooksPanel, type BooksView } from "./accounting-books-panel";
+import { CustomerReceivableAging } from "./customer-receivable-aging";
 import { exportReport, type ReportColumn } from "@/lib/pdf-report";
 import { logoSrc, usePublicSettings } from "@/lib/public-settings";
 import { findAccountingReferenceTransaction } from "./accounting-reference-details";
@@ -26,16 +28,29 @@ import { DateField } from "@/components/ui/date-field";
 import { usePrint, type PrintJob } from "@/components/print/print-provider";
 import { buildBrandedReceiptHtml, type BrandedReceiptDoc } from "@/lib/branded-receipt";
 
-type Tab = "receipts" | "payments" | "expenses" | "categories" | "statement" | "receivables" | "pnl";
+type Tab = BooksView | "receipts" | "payments" | "expenses" | "categories" | "statement" | "receivables" | "aging" | "pnl";
 
-const TABS: { id: Tab; label: string; icon: any }[] = [
+const BOOK_TABS = [
+  { id: "overview", label: "نظرة عامة", icon: ChartNoAxesCombined },
+  { id: "accounts", label: "دليل الحسابات", icon: BookOpen },
+  { id: "journal", label: "القيود اليومية", icon: FileText },
+  { id: "ledger", label: "الأستاذ العام", icon: BookOpen },
+  { id: "trial", label: "ميزان المراجعة", icon: Scale },
+  { id: "statements", label: "القوائم المالية", icon: TrendingUp },
+  { id: "departments", label: "أداء الأقسام", icon: ChartNoAxesCombined },
+  { id: "controls", label: "الرقابة المالية", icon: ShieldCheck },
+] satisfies { id: BooksView; label: string; icon: typeof FileText }[];
+
+const TABS: { id: Tab; label: string; icon: typeof FileText }[] = [
+  ...BOOK_TABS,
   { id: "receipts",   label: "سندات القبض",  icon: Receipt },
   { id: "payments",   label: "سندات الصرف",  icon: Wallet },
   { id: "expenses",   label: "المصاريف",     icon: FileText },
   { id: "categories", label: "أنواع المصاريف", icon: FileText },
   { id: "statement",  label: "كشف حساب",     icon: FileText },
   { id: "receivables", label: "تقارير الذمم", icon: TrendingUp },
-  { id: "pnl",        label: "ملخص التدفق النقدي", icon: TrendingUp },
+  { id: "aging", label: "أعمار الذمم", icon: TrendingUp },
+  { id: "pnl",        label: "ملخص السندات", icon: TrendingUp },
 ];
 
 const METHODS: { value: string; label: string }[] = [
@@ -81,17 +96,26 @@ type Expense = {
 };
 type Category = { id: number; name: string; nameAr: string; isActive: number };
 
-export default function AccountingPage() {
-  const [tab, setTab] = useState<Tab>("receipts");
+export default function AccountingPage({ me }: { me: AdminMe }) {
   const routeSearch = useSearch();
+  const requested = new URLSearchParams(routeSearch).get("tab");
+  const [tab, setTab] = useState<Tab>(() => TABS.find((item) => item.id === requested)?.id ?? "overview");
   useEffect(() => {
-    const requested = new URLSearchParams(routeSearch).get("tab") as Tab | null;
-    if (requested && TABS.some((item) => item.id === requested)) setTab(requested);
-  }, [routeSearch]);
+    const target = TABS.find((item) => item.id === requested);
+    if (target) setTab(target.id);
+  }, [requested]);
+  const book = BOOK_TABS.find((item) => item.id === tab);
+  const related = [
+    { href: "/admin/customers", label: "الزبائن", allowed: hasPerm(me, "customers") },
+    { href: "/admin/suppliers", label: "الموردون", allowed: true },
+    { href: "/admin/hr/salaries", label: "حسابات الموظفين", allowed: (["hr", "payroll_view", "employee_salaries_view"] as const).some((permission) => hasPerm(me, permission)) },
+    { href: "/admin/assets/depreciation", label: "الأصول والإهلاك", allowed: hasPerm(me, "products") || hasPerm(me, "depreciation_view") },
+    { href: "/admin/finance/daily-report", label: "إغلاق الصندوق اليومي", allowed: true },
+  ];
   return (
-    <div className="space-y-4" dir="rtl">
+    <div className="min-w-0 space-y-4" dir="rtl">
       <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-bold text-foreground">الحسابات</h1>
+        <h1 className="flex items-center gap-2 text-2xl font-bold text-foreground"><ChartNoAxesCombined className="h-6 w-6 text-primary" />لوحة الحسابات</h1>
       </div>
 
       <div className="flex flex-wrap gap-2 border-b border-border/30">
@@ -99,7 +123,7 @@ export default function AccountingPage() {
           const Icon = t.icon;
           const active = tab === t.id;
           return (
-            <Button variant="ghost" key={t.id} onClick={() => setTab(t.id)}
+            <Button variant={active ? "secondary" : "ghost"} key={t.id} onClick={() => setTab(t.id)} aria-pressed={active}
               className={`flex items-center gap-2 px-3 py-2 text-sm border-b-2 -mb-px transition-colors
                 ${active ? "border-primary text-primary font-medium" : "border-transparent text-muted-foreground hover:text-foreground"}`}>
               <Icon className="w-4 h-4" />{t.label}
@@ -107,7 +131,12 @@ export default function AccountingPage() {
           );
         })}
       </div>
+      {tab === "overview" && <nav aria-label="الأقسام المالية المرتبطة" className="flex flex-wrap gap-2">
+        {related.filter((item) => item.allowed).map((item) => <Button key={item.href} asChild variant="outline" size="sm"><Link href={item.href}>{item.label}</Link></Button>)}
+      </nav>}
 
+      {book && <AccountingBooksPanel view={book.id} onNavigate={setTab} />}
+      {tab === "aging"      && <CustomerReceivableAging />}
       {tab === "receipts"   && <ReceiptsTab />}
       {tab === "payments"   && <PaymentsTab />}
       {tab === "expenses"   && <ExpensesTab />}
@@ -609,7 +638,7 @@ function ReceiptAllocationPanel({ customerId, accountType, accountId, receivedAm
   return <div className="col-span-2 space-y-3 rounded-xl border border-primary/20 bg-primary/5 p-3">
     <div className="flex flex-wrap items-center justify-between gap-2"><div><div className="text-sm font-semibold">تطبيق سند القبض</div><div className="text-xs text-muted-foreground">وزّع المبلغ على سجل واحد أو عدة سجلات. لا يتم ترحيل التوزيع قبل الاعتماد.</div></div></div>
     {records.data && <div className="grid grid-cols-2 gap-2 sm:grid-cols-4"><MiniAccountStat label="إجمالي الذمم" value={formatCurrency(records.data.summary.totalOutstanding)} /><MiniAccountStat label="ذمم الكوشات" value={formatCurrency(records.data.summary.totalKoshaOutstanding)} /><MiniAccountStat label="ذمم المتجر" value={formatCurrency(records.data.summary.totalStoreOutstanding)} /><MiniAccountStat label="رصيد العميل" value={formatCurrency(records.data.summary.availableCustomerCredit)} /></div>}
-    {records.isLoading ? <div className="text-xs text-muted-foreground">جارٍ تحميل السجلات غير المسددة…</div> : records.data?.records.length ? <div className="max-h-64 overflow-auto rounded-lg border border-border/30 bg-card"><table className="w-full min-w-[720px] text-xs"><thead><tr className="border-b text-right text-muted-foreground"><th className="p-2">المصدر</th><th className="p-2">الرقم</th><th className="p-2">الإجمالي</th><th className="p-2">المدفوع</th><th className="p-2">المتبقي</th><th className="p-2">التوزيع</th></tr></thead><tbody>{records.data.records.map((record) => { const allocation = allocations.find((item) => item.sourceType === record.source_type && item.sourceId === record.source_id); return <tr key={`${record.source_type}-${record.source_id}`} className="border-b border-border/20"><td className="p-2">{label[record.source_type]}</td><td className="p-2 font-medium">{record.reference}</td><td className="p-2">{formatCurrency(record.total)}</td><td className="p-2">{formatCurrency(record.paid)}</td><td className="p-2 font-bold">{formatCurrency(record.remaining)}</td><td className="p-2"><input type="number" min="0" max={record.remaining} value={allocation?.amount ?? ""} onChange={(event) => update(record, event.target.value)} className="w-28 rounded border border-border/40 bg-background px-2 py-1" /></td></tr>; })}</tbody></table></div> : <div className="text-xs text-muted-foreground">لا توجد ذمم مفتوحة لهذا الحساب.</div>}
+    {records.isError ? <p role="alert" className="text-xs text-destructive">{apiErrorMessage(records.error, "تعذّر تحميل ذمم الحساب.")}</p> : records.isLoading ? <div className="text-xs text-muted-foreground">جارٍ تحميل السجلات غير المسددة…</div> : records.data?.records.length ? <div className="max-h-64 overflow-auto rounded-lg border border-border/30 bg-card"><table className="w-full min-w-[720px] text-xs"><thead><tr className="border-b text-right text-muted-foreground"><th className="p-2">المصدر</th><th className="p-2">الرقم</th><th className="p-2">الإجمالي</th><th className="p-2">المدفوع</th><th className="p-2">المتبقي</th><th className="p-2">التوزيع</th></tr></thead><tbody>{records.data.records.map((record) => { const allocation = allocations.find((item) => item.sourceType === record.source_type && item.sourceId === record.source_id); return <tr key={`${record.source_type}-${record.source_id}`} className="border-b border-border/20"><td className="p-2">{label[record.source_type]}</td><td className="p-2 font-medium">{record.reference}</td><td className="p-2">{formatCurrency(record.total)}</td><td className="p-2">{formatCurrency(record.paid)}</td><td className="p-2 font-bold">{formatCurrency(record.remaining)}</td><td className="p-2"><input type="number" min="0" max={record.remaining} value={allocation?.amount ?? ""} onChange={(event) => update(record, event.target.value)} className="w-28 rounded border border-border/40 bg-background px-2 py-1" /></td></tr>; })}</tbody></table></div> : <div className="text-xs text-muted-foreground">لا توجد ذمم مفتوحة لهذا الحساب.</div>}
     <label className="flex items-center gap-2 text-xs font-medium"><input type="checkbox" checked={saveRemainderAsCredit} onChange={(event) => onChange({ allocations, saveRemainderAsCredit: event.target.checked })} />حفظ المتبقي ({formatCurrency(remainder)}) كرصيد غير مخصص للعميل</label>
     {allocated > received && <div className="text-xs text-destructive">التوزيع أكبر من المبلغ المستلم.</div>}
     {allocations.length === 1 && records.data?.records.find((record) => record.source_type === allocations[0].sourceType && record.source_id === allocations[0].sourceId) && <div className="text-xs text-muted-foreground">بعد التوزيع: {formatCurrency(Math.max(0, (records.data.records.find((record) => record.source_type === allocations[0].sourceType && record.source_id === allocations[0].sourceId)?.remaining ?? 0) - Number(allocations[0].amount || 0)))}</div>}

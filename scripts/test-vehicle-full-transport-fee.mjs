@@ -133,8 +133,12 @@ const commandHtml = renderFragment(`exports.Render=()=> <>${metric.getText(enter
   Metric: props => createElement("div", null, props.label, props.value),
 });
 assert.ok(commandHtml.includes("15,000"));
-assert.ok(!commandHtml.includes("11,538.46"), "command center must not present collection share as income");
-assert.ok(commandHtml.includes("إجمالي أجور النقل المسجلة"));
+assert.match(commandHtml, /<div>إجمالي أجور النقل المسجلة15,000 د\.ع<\/div>/,
+  "the income metric must keep the full recorded fee");
+assert.match(commandHtml, /<th[^>]*>الأجرة المسجلة<\/th><th[^>]*>المحصّل المنسوب<\/th>/,
+  "recorded fee and collection must have distinct columns");
+assert.match(commandHtml, /<td>15,000 د\.ع<\/td><td>11,538\.46 د\.ع<\/td>/,
+  "the collection share must stay in its own column alongside the full fee");
 assert.ok(!commandHtml.includes(">المنفذ<"));
-assert.equal((commandHtml.match(/<th\b/g) ?? []).length, 8);
+assert.equal((commandHtml.match(/<th\b/g) ?? []).length, 9);
 console.log("PASS full saved vehicle fees: actual two-source mapper/summary, original cash compatibility, signed profit, fleet SQL scope and original vehicle/command-center JSX.");

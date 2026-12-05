@@ -26,6 +26,7 @@ import type { TransportPlanView } from "@/lib/booking-transport-plan";
 import { servicesWithTransport } from "@/lib/booking-transport";
 const BookingPreparationDetail=lazy(()=>import("./preparation").then(module=>({default:module.PreparationDetail})));
 import { employeeMatchesSearch } from "@/lib/employee-identity";
+import { bookingStockShortageMessage } from "@/lib/booking-stock-shortage-message";
 import {
   AlertTriangle,
   ArchiveRestore,
@@ -114,7 +115,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { useToast } from "@/hooks/use-toast";
-import { adminFetch, compressImageFile, fetchAdminMe, formatCurrency, hasPerm } from "./_lib";
+import { adminFetch, AjNApiError, apiErrorMessage, compressImageFile, fetchAdminMe, formatCurrency, hasPerm } from "./_lib";
 import { printStandaloneDocument } from "@/lib/pdf";
 
 type TransportValue = { mode: "ajn" | "customer" | null; fee: number; vehicleId: number | null; driverId: number | null; note: string | null; inTotal?: boolean };
@@ -849,7 +850,23 @@ function ProductsTab({ base, queryKey }: { base: string; queryKey: unknown[] }) 
   useEffect(() => { if (products.data && draft === null) setDraft(products.data.items); }, [products.data, draft]);
   const warehouseOptions = useWarehouseOptions();
   const lines = draft ?? products.data?.items ?? [];
-  const save = useMutation({ mutationFn: () => adminFetch(`${base}/products`, { method: "PUT", body: JSON.stringify({ items: lines.map((line) => ({ productId: line.productId, variantId: line.variantId, quantity: line.quantity, unitPrice: line.unitPrice, discount: line.discount, warehouseId: line.warehouseId ?? null, note: line.note ?? null })) }) }), onSuccess: () => { queryClient.invalidateQueries({ queryKey }); toast({ title: "تم حجز منتجات الحجز" }); }, onError: (error: any) => toast({ title: "تعذر حجز المنتجات", description: error?.message, variant: "destructive" }) });
+  const save = useMutation({
+    mutationFn: (products: ProductLine[]) => adminFetch(`${base}/products`, { method: "PUT", body: JSON.stringify({ items: products.map((line) => ({ productId: line.productId, variantId: line.variantId, quantity: line.quantity, unitPrice: line.unitPrice, discount: line.discount, warehouseId: line.warehouseId ?? null, note: line.note ?? null })) }) }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey });
+      toast({ title: "تم حجز منتجات الحجز" });
+    },
+    onError: (error, products) => {
+      const shortage = error instanceof AjNApiError && error.status === 409
+        ? bookingStockShortageMessage(error.data, products)
+        : undefined;
+      toast({
+        title: "تعذر حجز المنتجات",
+        description: shortage ? <span className="whitespace-pre-line break-words">{shortage}</span> : apiErrorMessage(error),
+        variant: "destructive",
+      });
+    },
+  });
   const action = useMutation({ mutationFn: (name: string) => adminFetch(`${base}/products`, { method: "POST", body: JSON.stringify({ action: name }) }), onSuccess: () => { queryClient.invalidateQueries({ queryKey }); toast({ title: "تم تحديث حركة المنتجات" }); }, onError: (error: any) => toast({ title: "تعذر تحديث المنتجات", description: error?.message, variant: "destructive" }) });
   const add = (item: CatalogItem) => {
     if (lines.some((line) => line.productId === item.id && line.variantId == null)) return;
@@ -857,7 +874,7 @@ function ProductsTab({ base, queryKey }: { base: string; queryKey: unknown[] }) 
   };
   const update = (index: number, patch: Partial<ProductLine>) => setDraft(lines.map((line, lineIndex) => lineIndex === index ? { ...line, ...patch } : line));
   return <div className="ajn-op-tab-panel ajn-op-products-panel">
-    <div className="ajn-op-section-head"><div><ShoppingBag /><span><small>المتجر والمخزون</small><h2>منتجات الحجز</h2></span></div><div className="ajn-op-actions"><OperationStatus value={products.data?.stage ?? "draft"} /><Button className="ajn-op-import" onClick={() => document.getElementById("booking-product-search")?.focus()}><ShoppingBag /> استيراد من المتجر</Button><Button variant="outline" onClick={() => action.mutate("release")} disabled={action.isPending || !lines.length}><RotateCcw /> تحرير الحجز</Button><Button className="ajn-op-primary" onClick={() => save.mutate()} disabled={save.isPending || !lines.length}>{save.isPending ? <Loader2 className="animate-spin" /> : <Check />} حفظ وحجز المخزون</Button></div></div>
+    <div className="ajn-op-section-head"><div><ShoppingBag /><span><small>المتجر والمخزون</small><h2>منتجات الحجز</h2></span></div><div className="ajn-op-actions"><OperationStatus value={products.data?.stage ?? "draft"} /><Button className="ajn-op-import" onClick={() => document.getElementById("booking-product-search")?.focus()}><ShoppingBag /> استيراد من المتجر</Button><Button variant="outline" onClick={() => action.mutate("release")} disabled={action.isPending || !lines.length}><RotateCcw /> تحرير الحجز</Button><Button className="ajn-op-primary" onClick={() => save.mutate(lines)} disabled={save.isPending || !lines.length}>{save.isPending ? <Loader2 className="animate-spin" /> : <Check />} حفظ وحجز المخزون</Button></div></div>
     <div className="ajn-op-picker"><Search /><Input id="booking-product-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="ابحث باسم المنتج أو الباركود" /><div className="ajn-op-picker-results">{catalog.data?.data?.map((item) => <Button variant="ghost" key={item.id} type="button" onClick={() => add(item)} disabled={item.available <= 0}><ProductThumb src={item.imageUrl} name={item.name} /><span><b>{item.name}</b><small>{item.stockOwnerName ? `مخزون مشترك مع ${item.stockOwnerName}` : item.barcode || item.category || "منتج متجر"}</small></span><span><strong>{item.available}</strong><small>متاح</small></span><Plus /></Button>)}</div></div>
     <QueryState loading={products.isLoading} error={products.error} empty={!lines.length}><div className="ajn-op-table-wrap"><table className="ajn-op-table ajn-op-products-table"><thead><tr><th>المنتج</th><th>الفئة</th><th>المتغير</th><th>اللون</th><th>المخزن</th><th>المتاح</th><th>المحجوز</th><th>المطلوب</th><th>المجهز</th><th>المسلّم</th><th>السعر</th><th>الخصم</th><th>الإجمالي</th><th>الحالة</th><th aria-label="إزالة" /></tr></thead><tbody>{lines.map((line, index) => { const item = catalog.data?.data.find((entry) => entry.id === line.productId); const variants = item?.variants ?? line.variants ?? []; const prepared = line.status === "consumed" ? line.quantity : 0; return <tr key={`${line.productId}:${line.variantId ?? 0}:${line.id}`}><td><div className="ajn-op-product-cell"><ProductThumb src={line.imageUrl ?? item?.imageUrl} name={line.productName} onOpen={(src) => setPreview({ src, name: line.productName })} /><span><b>{line.productName}</b><small>{line.stockOwnerName ? `مخزون مشترك مع ${line.stockOwnerName}` : line.barcode}</small></span></div></td><td>{item?.category || line.category || "متجر AJN"}</td><td><select value={line.variantId ?? ""} onChange={(event) => { const variantId = event.target.value ? Number(event.target.value) : null; const variant = variants.find((entry) => entry.id === variantId); update(index, { variantId, variantLabel: variant ? [variant.color, variant.size].filter(Boolean).join(" / ") : null, color: variant?.color ?? null, available: variant?.available ?? item?.available ?? line.available }); }}><option value="">بدون متغير</option>{variants.map((variant) => <option key={variant.id} value={variant.id}>{[variant.color, variant.size].filter(Boolean).join(" / ")} · متاح {variant.available}</option>)}</select></td><td>{line.color || "—"}</td><td><select aria-label={`مخزن ${line.productName}`} value={line.warehouseId ?? ""} disabled={line.status === "consumed"} onChange={(event) => update(index, { warehouseId: event.target.value ? Number(event.target.value) : null })}><option value="">الرئيسي</option>{(warehouseOptions.data?.data ?? []).filter((row) => !row.isMain && row.isActive).map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}</select></td><td className={line.quantity > line.available ? "is-danger" : ""}>{line.available}</td><td>{line.reserved}</td><td><Input type="number" min={1} value={line.quantity} onChange={(event) => update(index, { quantity: Math.max(1, Number(event.target.value) || 1) })} /></td><td>{prepared}</td><td>{prepared}</td><td><Input type="number" min={0} value={line.unitPrice} onChange={(event) => update(index, { unitPrice: Math.max(0, Number(event.target.value) || 0) })} /></td><td><Input type="number" min={0} value={line.discount} onChange={(event) => update(index, { discount: Math.max(0, Number(event.target.value) || 0) })} /></td><td>{money(Math.max(0, line.unitPrice * line.quantity - line.discount))}</td><td><OperationStatus value={line.status} /></td><td><Button variant="ghost" size="icon" aria-label={`إزالة ${line.productName}`} onClick={() => setDraft(lines.filter((_, lineIndex) => lineIndex !== index))}>×</Button></td></tr>; })}</tbody><tfoot><tr><td colSpan={11}>إجمالي منتجات الحجز</td><td>{money(lines.reduce((sum, line) => sum + Math.max(0, line.unitPrice * line.quantity - line.discount), 0))}</td><td colSpan={2} /></tr></tfoot></table></div></QueryState>
     <ProductImagePreview image={preview} onClose={() => setPreview(null)} />

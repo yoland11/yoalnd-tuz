@@ -1086,7 +1086,7 @@ export default function Admin() {
           <Route path="/admin/accounting">
             {() => (
               <Guard me={me} perm="accounting">
-                <AccountingPage />
+                <AccountingPage me={me} />
               </Guard>
             )}
           </Route>

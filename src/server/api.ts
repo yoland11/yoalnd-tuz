@@ -1,3 +1,8 @@
+import { pool as accountingReadPool } from "@workspace/db";
+import { parseBookFilters, readAccountingBooks } from "@/server/accounting-books";
+import { availableCustomerCreditSql } from "@/server/customer-credit";
+import { parseSupplierStatementFilters, readSupplierStatement } from "@/server/supplier-account-statement";
+import { parseCustomerAgingFilters, readCustomerReceivableAging } from "@/server/customer-receivable-aging";
 import {masterClosingReversalOptionsSchema} from "../lib/vehicle-partnership/master-reopen";
 import {researchCostAttributionConflict} from '@/lib/research-contract';
 import { revalidateTag, unstable_cache } from "next/cache";
@@ -74386,11 +74391,7 @@ async function handleAccounting(
           ) records ORDER BY date DESC, source_id DESC
         `);
         const records = (rows.rows ?? []) as any[];
-        const credit = await db.execute(sql`
-          SELECT coalesce(sum(amount::numeric), 0)::float AS total
-          FROM receipt_voucher_allocations WHERE customer_id = ${customerId}
-            AND source_type = 'customer_credit' AND posted_at IS NOT NULL
-        `);
+        const credit = await db.execute(availableCustomerCreditSql(customerId));
         const totalOutstanding = money(
           records.reduce((sum, row) => sum + money(row.remaining), 0),
         );
@@ -78024,6 +78025,36 @@ export async function handleApi(req: NextRequest, rawParts: string[] = []) {
     if (!root && req.method === "GET") return json({ status: "ok" });
     if (req.method === "GET" && root === "healthz")
       return json({ status: "ok" });
+    const accountingBooks = parts.length === 3 && root === "admin" && parts[1] === "accounting" && parts[2] === "books";
+    const customerAging = parts.length === 4 && root === "admin" && parts[1] === "accounting" && parts[2] === "receivables" && parts[3] === "aging";
+    const supplierStatement = parts.length === 4 && root === "admin" && parts[1] === "suppliers" && parts[3] === "statement";
+    if (accountingBooks || customerAging || supplierStatement) {
+      const auth = await requirePermission(req, "accounting");
+      if (isResponse(auth)) return auth;
+      if (req.method !== "GET") return error("الطلب غير مدعوم", 405);
+      const requestId = makeRequestId(req.headers.get("x-request-id"));
+      const headers = { "Cache-Control": "private, no-store" };
+      const query = Object.fromEntries(req.nextUrl.searchParams);
+      try {
+        if (supplierStatement) {
+          const filters = parseSupplierStatementFilters.safeParse({ ...query, supplierId: parts[2] });
+          if (!filters.success) return validationError("supplier.statement", filters);
+          const statement = await readSupplierStatement(filters.data, accountingReadPool);
+          return statement ? json(statement, 200, headers) : error("المورد غير موجود", 404, { requestId, headers });
+        }
+        if (customerAging) {
+          const filters = parseCustomerAgingFilters.safeParse(query);
+          if (!filters.success) return validationError("accounting.aging", filters);
+          return json(await readCustomerReceivableAging(filters.data, accountingReadPool), 200, headers);
+        }
+        const filters = parseBookFilters.safeParse(query);
+        if (!filters.success) return validationError("accounting.books", filters);
+        return json(await readAccountingBooks(filters.data, accountingReadPool), 200, headers);
+      } catch (cause) {
+        console.error("Accounting read failed", { requestId, actorId: auth.id, path: req.nextUrl.pathname, error: safeServerError(cause) });
+        return error("تعذّرت قراءة التقرير المحاسبي. راجع سجل الخادم باستخدام رقم الطلب.", 500, { code: "DATABASE_ERROR", requestId, headers });
+      }
+    }
     if (req.method === "GET" && root === "attendance-kiosk" && parts[1]) {
       const limit = await consumeRateLimit({ action: "attendance-kiosk", keyParts: [ip(req)], limit: 120, windowMs: 60_000 });
       if (!limit.allowed) return rateLimitError(limit);

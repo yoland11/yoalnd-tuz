@@ -30,6 +30,7 @@ const { NextRequest, NextResponse } = await import("next/server");
 const { z } = await import("zod");
 const { createApiErrorPayload, makeRequestId } = await import("../src/server/write-safety");
 const { readRequestBody } = await import("../src/server/request-body");
+const { SupabaseStorageProvider } = await import("../src/server/storage/supabase-provider");
 
 const run = `gphoto-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
 const bucket = "ajn-group-photo-test";
@@ -75,6 +76,7 @@ const privateFetch: typeof fetch = async (input, init) => {
   assert.equal(url.origin, storageOrigin, "test must never contact Production or real Supabase storage");
   return fetch(input, init);
 };
+const cloudStorage = new SupabaseStorageProvider({ url: storageOrigin, serviceKey: storageKey, bucket, fetchImpl: privateFetch });
 
 const source = ts.createSourceFile("api.ts", readFileSync("src/server/api.ts", "utf8"), ts.ScriptTarget.Latest, true);
 function declaration(name: string): ts.FunctionDeclaration {
@@ -103,7 +105,8 @@ const audits: Array<{ action: string; entityType: string; entityId: number; meta
 const context: any = vm.createContext({
   db, sql, eq, and, desc, inArray, serviceOrdersTable, photographyUploadsTable, photographyEventsTable, staffTable,
   z, Buffer, NextResponse, Headers, URLSearchParams, createHash, createApiErrorPayload, makeRequestId, readRequestBody,
-  BOOKING_GROUP_PHOTO_BUCKET: bucket, STORAGE_URL: storageOrigin, STORAGE_SERVICE_KEY: storageKey, fetch: privateFetch,
+  BOOKING_GROUP_PHOTO_BUCKET: bucket, STORAGE_URL: storageOrigin, STORAGE_SERVICE_KEY: storageKey,
+  getAjnRuntimeConfig: () => ({ mode: "cloud" }), cloudStorageProvider: () => cloudStorage,
   logAdminActivity: async (_req: unknown, action: string, entityType: string, entityId: number, metadata: any) => { audits.push({ action, entityType, entityId, metadata }); },
   console,
 });

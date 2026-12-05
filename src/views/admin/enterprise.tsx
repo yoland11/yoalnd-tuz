@@ -7,7 +7,7 @@ import {
   type ReactNode,
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useLocation } from "wouter";
+import { Link, useSearch } from "wouter";
 import { TransportReceiptAction } from "@/components/transport-receipt-dialog";
 const transportMoney=(value:number|null)=>value==null?"غير موزّع":formatCurrency(value);
 import {
@@ -246,7 +246,7 @@ type VehicleFinancials = {
     categories: Record<string, number>;
   };
   trips: Array<{
-    source?: "kosha" | "service";
+    source?: "kosha" | "service" | "trip";
     bookingId: number;
     bookingNo: string;
     customerName: string;
@@ -1702,11 +1702,13 @@ function newVehicleExpenseKey() {
   return `vehicle-expense-${uuid}`;
 }
 
-function VehicleProfitabilityTab({ active }: { active: boolean }) {
+export function VehicleProfitabilityTab({ active }: { active: boolean }) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
-  const [location] = useLocation();
-  const [vehicleId, setVehicleId] = useState<number | null>(null);
+  const search = useSearch();
+  const value = Number(new URLSearchParams(search).get("vehicle"));
+  const requestedId = Number.isSafeInteger(value) && value > 0 ? value : null;
+  const [selection, setSelection] = useState<{ requestedId: number | null; vehicleId: number | null }>();
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [expenseOpen, setExpenseOpen] = useState(false);
@@ -1736,20 +1738,16 @@ function VehicleProfitabilityTab({ active }: { active: boolean }) {
     enabled: active && expenseOpen,
     staleTime: 30_000,
   });
-  const activeVehicles = (vehicles.data?.data ?? []).filter((vehicle) => vehicle.isActive && vehicle.status !== "inactive");
-  useEffect(() => {
-    if (!active || !activeVehicles.length) return;
-    const requestedVehicleId = Number(new URLSearchParams(location.split("?")[1] ?? "").get("vehicle"));
-    if (requestedVehicleId && activeVehicles.some((vehicle) => vehicle.id === requestedVehicleId)) {
-      setVehicleId(requestedVehicleId);
-      return;
-    }
-    if (!vehicleId) setVehicleId(activeVehicles[0].id);
-  }, [active, vehicleId, activeVehicles, location]);
+  const fleet = vehicles.data?.data ?? [];
+  const selectedId = selection?.requestedId === requestedId ? selection.vehicleId : requestedId ?? fleet.find((item) => item.isActive && item.status !== "inactive")?.id ?? fleet[0]?.id;
+  const selected = fleet.find((item) => item.id === selectedId);
+  const vehicleId = selected?.id;
+  const canAddExpense = Boolean(selected?.isActive && selected.status !== "inactive");
+  const rangeValid = !from || !to || from <= to;
   const financials = useQuery<VehicleFinancials>({
     queryKey: ["admin", "enterprise", "vehicle-financial", vehicleId, from, to],
     queryFn: () => adminFetch(`/admin/enterprise/vehicles/${vehicleId}/financial?${new URLSearchParams({ ...(from ? { from } : {}), ...(to ? { to } : {}) }).toString()}`),
-    enabled: active && Boolean(vehicleId),
+    enabled: active && Boolean(vehicleId) && rangeValid && !vehicles.isError,
     staleTime: 12_000,
   });
   const refresh = () => queryClient.invalidateQueries({ queryKey: ["admin", "enterprise", "vehicle-financial"] });
@@ -1792,18 +1790,18 @@ function VehicleProfitabilityTab({ active }: { active: boolean }) {
     onError: (error) => toast({ title: "تعذر عكس المصروف", description: apiErrorMessage(error), variant: "destructive" }),
   });
   const data = financials.data;
-  const canCreateExpense = Boolean(vehicleId) && Number(expense.amount) > 0 && Boolean(expense.expenseDate);
+  const canCreateExpense = canAddExpense && Number(expense.amount) > 0 && Boolean(expense.expenseDate);
   return (
     <div className="space-y-4">
       <Panel>
         <div className="flex flex-wrap items-start justify-between gap-3">
           <SectionTitle icon={Car} title="تقرير أرباح السيارات" description="أجور النقل تُنسب تحليلياً للسيارة بعد تنفيذ دفعات الحجز؛ المال الفعلي يبقى في الصندوق الرئيسي أو الحساب البنكي." />
           <div className="flex flex-wrap items-center gap-2">
-            <select aria-label="اختر السيارة" value={vehicleId ?? ""} onChange={(event) => setVehicleId(event.target.value ? Number(event.target.value) : null)} className="h-9 min-w-48 rounded-lg border border-border/40 bg-background px-3 text-sm">
+            <select aria-label="اختر السيارة" value={vehicleId ?? ""} onChange={(event) => setSelection({ requestedId, vehicleId: event.target.value ? Number(event.target.value) : null })} className="h-9 min-w-48 rounded-lg border border-border/40 bg-background px-3 text-sm">
               <option value="">اختر السيارة</option>
-              {activeVehicles.map((vehicle) => <option key={vehicle.id} value={vehicle.id}>{vehicle.name} · {vehicle.plateNumber}</option>)}
+              {fleet.map((vehicle) => <option key={vehicle.id} value={vehicle.id}>{vehicle.name} · {vehicle.plateNumber}{!vehicle.isActive || vehicle.status === "inactive" ? " · متوقفة" : ""}</option>)}
             </select>
-            <Button type="button" onClick={() => { setExpense((current) => ({ ...current, idempotencyKey: newVehicleExpenseKey() })); setExpenseOpen(true); }} disabled={!vehicleId} className="gap-2">
+            <Button type="button" onClick={() => { setExpense((current) => ({ ...current, idempotencyKey: newVehicleExpenseKey() })); setExpenseOpen(true); }} disabled={!canAddExpense} className="gap-2">
               <BadgeDollarSign className="h-4 w-4" /> إضافة مصروف سيارة
             </Button>
             {vehicleId && <Link href={`/admin/vehicles/${vehicleId}?tab=partner`} className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-border/50 px-3 text-sm font-medium text-primary hover:bg-primary/5"><Users className="h-4 w-4" />الشراكة والأرباح</Link>}
@@ -1816,18 +1814,38 @@ function VehicleProfitabilityTab({ active }: { active: boolean }) {
         </div>
       </Panel>
 
-      {!vehicleId ? <Empty message="اختر سيارة لعرض حسابها المالي." /> : financials.isLoading ? <LoadingGrid /> : data ? <>
+      {vehicles.isError ? <Panel><p role="alert">{apiErrorMessage(vehicles.error, "تعذّر تحميل المركبات.")}</p><Button size="sm" variant="outline" className="mt-2" onClick={() => void vehicles.refetch()}>إعادة المحاولة</Button></Panel>
+      : vehicles.isLoading ? <LoadingGrid />
+      : !vehicleId ? <Empty message={!fleet.length ? "لا توجد مركبات لعرض تقريرها." : selectedId ? "المركبة المحددة غير موجودة." : "اختر سيارة لعرض حسابها المالي."} />
+      : !rangeValid ? <Panel><p role="alert">تاريخ النهاية يسبق تاريخ البداية.</p></Panel>
+      : financials.isError ? <Panel><p role="alert">{apiErrorMessage(financials.error, "تعذّر تحميل الحساب المالي للسيارة.")}</p><Button size="sm" variant="outline" className="mt-2" onClick={() => void financials.refetch()}>إعادة المحاولة</Button></Panel>
+      : financials.isLoading ? <LoadingGrid /> : data ? <>
         <div className="grid gap-3 md:grid-cols-3">
           <Metric icon={Route} label="إجمالي أجور النقل المسجلة" value={transportMoney(data.summary.transportationRevenue)} />
           <Metric icon={Wrench} label="مصاريف السيارة المنفذة" value={formatCurrency(data.summary.vehicleExpenses)} warning={data.summary.transportationRevenue != null && data.summary.vehicleExpenses > data.summary.transportationRevenue} />
           <Metric icon={BarChart3} label="صافي ربح السيارة" value={transportMoney(data.summary.netProfit)} warning={data.summary.netProfit != null && data.summary.netProfit < 0} />
         </div>
-        <div className="grid gap-4 xl:grid-cols-5">
-          <Panel className="xl:col-span-3 overflow-x-auto">
-            <SectionTitle icon={Route} title="سجل أجور النقل" description={`${data.summary.tripCount} رحلة نقل مسجلة ضمن الفترة المحددة. الأجرة الكلية المشتركة بين مركبات تبقى غير موزّعة.`} />
-            <table className="w-full min-w-[850px] text-right text-sm"><thead className="border-b border-border/30 text-xs text-muted-foreground"><tr><th className="p-2">الحجز</th><th className="p-2">الزبون</th><th className="p-2">تاريخ المناسبة</th><th className="p-2">أجرة النقل</th><th className="p-2">مصروف الرحلة</th><th className="p-2">ربح النقل</th><th className="p-2">السائق</th><th className="p-2">وصل النقل</th></tr></thead><tbody>{data.trips.length ? data.trips.map((trip) => <tr key={`${trip.source ?? "kosha"}-${trip.bookingId}`} className="border-b border-border/15 last:border-0"><td className="p-2"><Link href={`/admin/bookings/${trip.source ?? "kosha"}/${trip.bookingId}`} className="font-medium text-primary hover:underline">{trip.bookingNo}</Link></td><td className="p-2">{trip.customerName}</td><td className="p-2 tabular-nums">{trip.eventDate?.slice(0, 10) || "—"}</td><td className="p-2 font-medium tabular-nums">{transportMoney(trip.transportationFee)}</td><td className="p-2 tabular-nums text-rose-700">{formatCurrency(trip.tripExpense)}</td><td className="p-2 font-medium tabular-nums text-emerald-700">{transportMoney(trip.tripProfit)}</td><td className="p-2"><div className="flex flex-col gap-2">{trip.operations?.length ? trip.operations.map(operation=><TransportReceiptAction key={operation.id} reference={{source:trip.source??"kosha",id:trip.bookingId,tripId:operation.id}} label={`وصل رحلة ${operation.sequence}`}/>) : <TransportReceiptAction reference={{source:trip.source??"kosha",id:trip.bookingId}}/>}</div></td><td className="p-2">{trip.driverName || "—"}</td></tr>) : <tr><td colSpan={8} className="p-6 text-center text-muted-foreground">لا توجد حجوزات نقل لهذه السيارة ضمن الفترة المحددة.</td></tr>}</tbody></table>
+        <div className="space-y-4">
+          <Panel className="min-w-0">
+            <SectionTitle icon={Route} title="سجل رحلات المركبة" description={`${data.summary.tripCount} رحلة مسجّلة في الفترة. تبقى الأجرة المشتركة غير الموزّعة ظاهرة بحالتها.`} />
+            <div className="overflow-x-auto">
+              <table aria-label="رحلات المركبة" className="w-full min-w-[750px] text-right text-sm">
+                <thead className="border-b border-border/30 text-xs text-muted-foreground"><tr>
+                  {["الرحلة", "الزبون", "تاريخ المناسبة", "الأجرة المسجلة", "المحصّل المنسوب", "مصروف الرحلة", "صافي الرحلة", "السائق", "وصل النقل"].map((label) => <th key={label} scope="col" className="p-2">{label}</th>)}
+                </tr></thead>
+                <tbody>{data.trips.map((trip) => (
+                  <tr key={`${trip.source ?? "kosha"}-${trip.bookingId}`} className="border-b border-border/15 last:border-0 [&_td]:p-2">
+                    <td><Link className="font-medium text-primary hover:underline" href={trip.source === "trip" ? `/admin/vehicles/${vehicleId}?tab=trips` : `/admin/bookings/${trip.source ?? "kosha"}/${trip.bookingId}`}>{trip.bookingNo}</Link></td>
+                    <td>{trip.customerName}</td><td>{trip.eventDate?.slice(0, 10) || "—"}</td>
+                    <td>{transportMoney(trip.transportationFee)}</td><td>{transportMoney(trip.executedTransportationRevenue)}</td>
+                    <td>{formatCurrency(trip.tripExpense)}</td><td>{transportMoney(trip.tripProfit)}</td><td>{trip.driverName || "—"}</td>
+                    <td>{trip.source === "trip" ? "—" : trip.operations?.length ? <div className="flex flex-col gap-2">{trip.operations.map((operation) => <TransportReceiptAction key={operation.id} reference={{source:trip.source === "service" ? "service" : "kosha",id:trip.bookingId,tripId:operation.id}} label={`وصل رحلة ${operation.sequence}`} />)}</div> : <TransportReceiptAction reference={{ source:trip.source ?? "kosha",id:trip.bookingId }} />}</td>
+                  </tr>
+                ))}{!data.trips.length && <tr><td colSpan={9} className="p-6 text-center text-muted-foreground">لا توجد رحلات لهذه السيارة ضمن الفترة المحددة.</td></tr>}</tbody>
+              </table>
+            </div>
           </Panel>
-          <Panel className="xl:col-span-2">
+          <Panel>
             <SectionTitle icon={BarChart3} title="توزيع مصاريف السيارة" description="لا تُعد أجور النقل ربحاً قبل طرح المصاريف المنفذة." />
             <div className="space-y-2">{VEHICLE_EXPENSE_OPTIONS.map(([value, label]) => { const amount = Number(data.summary.categories[value] ?? 0); const ratio = data.summary.vehicleExpenses > 0 ? Math.round((amount / data.summary.vehicleExpenses) * 100) : 0; return <div key={value} className="rounded-lg border border-border/20 bg-background/35 p-3"><div className="flex items-center justify-between gap-3 text-sm"><span>{label}</span><strong className="tabular-nums">{formatCurrency(amount)}</strong></div><Progress value={ratio} className="mt-2 h-1.5" /></div>; })}</div>
           </Panel>

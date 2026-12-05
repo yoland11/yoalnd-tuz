@@ -77,6 +77,7 @@ import { adminFetch, hasPerm, type AdminMe, type Permission } from "./_lib";
 import { logoSrc, usePublicSettings } from "@/lib/public-settings";
 import { AdminNotificationsBell } from "./notifications-bell";
 import { AdminGlobalSearch } from "./global-search";
+import { PortalFavorites, PortalFavoritesButton } from "./portal-favorites";
 
 export type NavItem = {
   bookingChild?: boolean;
@@ -1158,6 +1159,18 @@ const NAV_GROUPS: NavGroup[] = [
 
 const ADMIN_NAV_ACCORDION_STORAGE_KEY = "ajn-admin-sidebar-open-groups";
 const ADMIN_SIDEBAR_COLLAPSED_STORAGE_KEY = "ajn-admin-sidebar-hidden";
+const FAVORITE_PORTAL_GROUPS: NavGroup[] = [
+  {
+    id: "staff-portals", label: "بوابات الموظفين", icon: Users,
+    items: [
+      { href: "/staff", label: "بوابة الموظفين", icon: Users, perm: "staff" },
+      { href: "/staff/koshas", label: "بوابة كادر الكوشات", icon: Package, perm: "koshas" },
+      { href: "/staff/photography", label: "بوابة موظفي التصوير", icon: Camera, perm: "photography" },
+      { href: "/staff/tailors", label: "بوابة الخياطين", icon: Scissors, perm: "tailoring" },
+    ],
+  },
+  ...NAV_GROUPS,
+];
 
 function isNavItem(item: NavEntry): item is NavItem {
   return "href" in item;
@@ -1230,6 +1243,18 @@ export function AdminLayout({
   const newMessageCount = messageCount?.count ?? 0;
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [favoritesOpen, setFavoritesOpen] = useState(false);
+  const [favoritesOpener, setFavoritesOpener] = useState<HTMLButtonElement | null>(null);
+  const favoriteGroups = useMemo(() => FAVORITE_PORTAL_GROUPS.map((group) => ({
+    id: group.id,
+    label: group.label,
+    items: group.items.filter((item): item is NavItem => isNavItem(item) && canSeeItem(me, item)),
+  })).filter((group) => group.items.length), [me]);
+
+  function openFavorites(event: React.MouseEvent<HTMLButtonElement>) {
+    setFavoritesOpener(event.currentTarget);
+    setFavoritesOpen(true);
+  }
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -1279,6 +1304,7 @@ export function AdminLayout({
         )}
       </aside>
       <div className="hidden md:flex fixed left-6 top-5 z-30 h-10 shrink-0 items-center gap-2">
+        <PortalFavoritesButton onClick={openFavorites} />
         <AdminGlobalSearch />
         <AdminNotificationsBell />
       </div>
@@ -1316,11 +1342,13 @@ export function AdminLayout({
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1">
+            <PortalFavoritesButton onClick={openFavorites} />
             <AdminGlobalSearch />
             <AdminNotificationsBell />
           </div>
         </div>
       </div>
+      <PortalFavorites key={me.id} userId={me.id} groups={favoriteGroups} open={favoritesOpen} onOpenChange={setFavoritesOpen} opener={favoritesOpener} />
       {mobileSidebarOpen && (
         <div className="md:hidden fixed inset-0 z-40" dir="rtl">
           <Button size="flush" variant="ghost"
