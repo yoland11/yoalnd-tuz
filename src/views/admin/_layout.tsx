@@ -1167,6 +1167,7 @@ const FAVORITE_PORTAL_GROUPS: NavGroup[] = [
       { href: "/staff/koshas", label: "بوابة كادر الكوشات", icon: Package, perm: "koshas" },
       { href: "/staff/photography", label: "بوابة موظفي التصوير", icon: Camera, perm: "photography" },
       { href: "/staff/tailors", label: "بوابة الخياطين", icon: Scissors, perm: "tailoring" },
+      { href: "/representative", label: "بوابة الممثلين", icon: UserCheck, perm: "representative.portal.access" },
     ],
   },
   ...NAV_GROUPS,

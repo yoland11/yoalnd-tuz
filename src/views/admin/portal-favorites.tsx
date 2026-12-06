@@ -10,7 +10,7 @@ import { cn } from "@/lib/utils";
 type PortalLink = { href: string; label: string; icon: LucideIcon; external?: boolean };
 export type FavoritePortalGroup = { id: string; label: string; items: PortalLink[] };
 
-const DEFAULT_FAVORITES = ["/staff", "/admin/attendance", "/admin/bookings", "/admin/sales", "/admin/finance/master-cash"];
+const DEFAULT_FAVORITES = ["/staff", "/representative", "/admin/attendance", "/admin/bookings", "/admin/sales", "/admin/finance/master-cash"];
 
 function readFavorites(key: string): string[] {
   try {
