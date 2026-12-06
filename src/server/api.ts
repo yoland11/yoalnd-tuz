@@ -3,6 +3,8 @@ import { parseBookFilters, readAccountingBooks } from "@/server/accounting-books
 import { availableCustomerCreditSql } from "@/server/customer-credit";
 import { parseSupplierStatementFilters, readSupplierStatement } from "@/server/supplier-account-statement";
 import { parseCustomerAgingFilters, readCustomerReceivableAging } from "@/server/customer-receivable-aging";
+import { AccountingChartError, createChartAccount, parseChartAccountCreate, parseChartParentUpdate, readAccountingChart, updateChartAccountParent } from "@/server/accounting-chart";
+import { AccountingPeriodConflict, changeAccountingPeriod, parseAccountingPeriod, parseAccountingPeriodChange, readAccountingPeriod } from "@/server/accounting-periods";
 import {masterClosingReversalOptionsSchema} from "../lib/vehicle-partnership/master-reopen";
 import {researchCostAttributionConflict} from '@/lib/research-contract';
 import { revalidateTag, unstable_cache } from "next/cache";
@@ -78053,6 +78055,55 @@ export async function handleApi(req: NextRequest, rawParts: string[] = []) {
       } catch (cause) {
         console.error("Accounting read failed", { requestId, actorId: auth.id, path: req.nextUrl.pathname, error: safeServerError(cause) });
         return error("تعذّرت قراءة التقرير المحاسبي. راجع سجل الخادم باستخدام رقم الطلب.", 500, { code: "DATABASE_ERROR", requestId, headers });
+      }
+    }
+    // Chart hierarchy and period closing: anyone with accounting reads them;
+    // only the main financial administrator may change them.
+    const accountingChart = parts.length === 3 && root === "admin" && parts[1] === "accounting" && parts[2] === "chart";
+    const accountingPeriods = parts.length === 3 && root === "admin" && parts[1] === "accounting" && parts[2] === "periods";
+    if (accountingChart || accountingPeriods) {
+      const auth = await requirePermission(req, "accounting");
+      if (isResponse(auth)) return auth;
+      const get = req.method === "GET";
+      const requestId = makeRequestId(req.headers.get("x-request-id"));
+      const headers = { "Cache-Control": "private, no-store" };
+      const actor = { id: auth.id, name: auth.fullName || auth.username };
+      if (!get && !canApproveFinancialTransactions(financialActor(auth))) {
+        return error("إدارة دليل الحسابات والفترات متاحة للمدير الرئيسي فقط", 403, { requestId, headers });
+      }
+      try {
+        if (accountingChart) {
+          if (get) return json(await readAccountingChart(accountingReadPool), 200, headers);
+          if (req.method === "POST") {
+            const parsed = parseChartAccountCreate.safeParse(await body(req));
+            if (!parsed.success) return validationError("accounting.chart", parsed);
+            return json(await createChartAccount(accountingReadPool, parsed.data, actor), 201, headers);
+          }
+          if (req.method === "PATCH") {
+            const parsed = parseChartParentUpdate.safeParse(await body(req));
+            if (!parsed.success) return validationError("accounting.chart", parsed);
+            return json(await updateChartAccountParent(accountingReadPool, parsed.data, actor), 200, headers);
+          }
+          return error("الطلب غير مدعوم", 405, { requestId, headers });
+        }
+        if (get) {
+          const parsed = parseAccountingPeriod.safeParse(Object.fromEntries(req.nextUrl.searchParams));
+          if (!parsed.success) return validationError("accounting.periods", parsed);
+          return json(await readAccountingPeriod(accountingReadPool, parsed.data), 200, headers);
+        }
+        if (req.method !== "POST") return error("الطلب غير مدعوم", 405, { requestId, headers });
+        const parsed = parseAccountingPeriodChange.safeParse(await body(req));
+        if (!parsed.success) return validationError("accounting.periods", parsed);
+        return json(await changeAccountingPeriod(accountingReadPool, parsed.data, actor), 200, headers);
+      } catch (cause) {
+        if (cause instanceof InvalidJsonBodyError || cause instanceof RequestBodyTooLargeError) throw cause;
+        if (cause instanceof AccountingChartError) return error(cause.message, cause.status, { requestId, headers });
+        if (cause instanceof AccountingPeriodConflict) return error(cause.message, 409, { requestId, headers });
+        console.error("Accounting endpoint failed", { requestId, actorId: auth.id, path: req.nextUrl.pathname, error: safeServerError(cause) });
+        if (accountingPeriods && (cause as { code?: string })?.code === "42P01") {
+          return error("تبويب الإغلاق المحاسبي يحتاج ترحيل قاعدة البيانات الخاص بالفترات.", 503, { code: "DATABASE_ERROR", requestId, headers });
+        }
+        return error("تعذّر إكمال العملية المحاسبية. راجع سجل الخادم باستخدام رقم الطلب.", 500, { code: "DATABASE_ERROR", requestId, headers });
       }
     }
     if (req.method === "GET" && root === "attendance-kiosk" && parts[1]) {

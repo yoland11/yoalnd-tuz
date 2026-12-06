@@ -98,10 +98,19 @@ export function createApiErrorPayload(input: {
   };
 }
 
+/** A posting dated inside a closed accounting period (raised by the period guard trigger). */
+export function isAccountingPeriodLocked(error: unknown): boolean {
+  const value = error as { code?: string; cause?: { code?: string } } | null;
+  return value?.code === "AJ001" || value?.cause?.code === "AJ001";
+}
+
 /** Maps PostgreSQL/Drizzle driver errors without leaking their raw detail. */
 export function mapWriteError(error: unknown): MappedWriteError {
   const value = error as { code?: string; message?: string; name?: string } | null;
   const pgCode = value?.code;
+  if (isAccountingPeriodLocked(error)) {
+    return { status: 409, code: "CONFLICT", message: "تاريخ الترحيل يقع ضمن فترة محاسبية مغلقة.", retryable: false };
+  }
   if (pgCode === "23505") return { status: 409, code: "DUPLICATE", message: DEFAULT_MESSAGES.DUPLICATE, retryable: false };
   if (pgCode === "23503") return { status: 409, code: "FOREIGN_KEY_CONFLICT", message: DEFAULT_MESSAGES.FOREIGN_KEY_CONFLICT, retryable: false };
   if (pgCode === "23502" || pgCode === "22P02" || pgCode === "22007" || pgCode === "22003")

@@ -1,7 +1,7 @@
 import { Fragment, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { shortBookingNumber } from "@/lib/booking-number";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Plus, Printer, Trash2, FileText, TrendingUp, Receipt, Wallet, Search, Download, FileSpreadsheet, ChevronDown, ChevronUp, BookOpen, ChartNoAxesCombined, Scale, ShieldCheck } from "lucide-react";
+import { Plus, Printer, Trash2, FileText, TrendingUp, Search, Download, FileSpreadsheet, ChevronDown, ChevronUp } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { TableTotalsFooter } from "@/components/ui/table-totals-footer";
@@ -12,6 +12,8 @@ import { formatIraqiPhone, formatIraqiPhoneInput, normalizeIraqiPhone } from "@/
 import { useToast } from "@/hooks/use-toast";
 import { Link, useSearch } from "wouter";
 import { AccountingBooksPanel, type BooksView } from "./accounting-books-panel";
+import { AccountingPeriodPanel } from "./accounting-period-panel";
+import { DinarGuilloche } from "./accounting-dinar";
 import { CustomerReceivableAging } from "./customer-receivable-aging";
 import { exportReport, type ReportColumn } from "@/lib/pdf-report";
 import { logoSrc, usePublicSettings } from "@/lib/public-settings";
@@ -28,30 +30,38 @@ import { DateField } from "@/components/ui/date-field";
 import { usePrint, type PrintJob } from "@/components/print/print-provider";
 import { buildBrandedReceiptHtml, type BrandedReceiptDoc } from "@/lib/branded-receipt";
 
-type Tab = BooksView | "receipts" | "payments" | "expenses" | "categories" | "statement" | "receivables" | "aging" | "pnl";
+type Tab = BooksView | "receipts" | "payments" | "expenses" | "categories" | "statement" | "receivables" | "aging" | "pnl" | "periods";
 
 const BOOK_TABS = [
-  { id: "overview", label: "نظرة عامة", icon: ChartNoAxesCombined },
-  { id: "accounts", label: "دليل الحسابات", icon: BookOpen },
-  { id: "journal", label: "القيود اليومية", icon: FileText },
-  { id: "ledger", label: "الأستاذ العام", icon: BookOpen },
-  { id: "trial", label: "ميزان المراجعة", icon: Scale },
-  { id: "statements", label: "القوائم المالية", icon: TrendingUp },
-  { id: "departments", label: "أداء الأقسام", icon: ChartNoAxesCombined },
-  { id: "controls", label: "الرقابة المالية", icon: ShieldCheck },
-] satisfies { id: BooksView; label: string; icon: typeof FileText }[];
+  { id: "overview", label: "نظرة عامة" },
+  { id: "accounts", label: "دليل الحسابات" },
+  { id: "journal", label: "القيود اليومية" },
+  { id: "ledger", label: "الأستاذ العام" },
+  { id: "trial", label: "ميزان المراجعة" },
+  { id: "statements", label: "القوائم المالية" },
+  { id: "departments", label: "أداء الأقسام" },
+  { id: "controls", label: "الرقابة المالية" },
+] satisfies { id: BooksView; label: string }[];
 
-const TABS: { id: Tab; label: string; icon: typeof FileText }[] = [
-  ...BOOK_TABS,
-  { id: "receipts",   label: "سندات القبض",  icon: Receipt },
-  { id: "payments",   label: "سندات الصرف",  icon: Wallet },
-  { id: "expenses",   label: "المصاريف",     icon: FileText },
-  { id: "categories", label: "أنواع المصاريف", icon: FileText },
-  { id: "statement",  label: "كشف حساب",     icon: FileText },
-  { id: "receivables", label: "تقارير الذمم", icon: TrendingUp },
-  { id: "aging", label: "أعمار الذمم", icon: TrendingUp },
-  { id: "pnl",        label: "ملخص السندات", icon: TrendingUp },
+/** Seventeen screens read as four groups; `?tab=` still opens any of them directly. */
+const TAB_GROUPS: { id: string; label: string; tabs: { id: Tab; label: string }[] }[] = [
+  { id: "books", label: "الدفاتر", tabs: BOOK_TABS },
+  { id: "vouchers", label: "السندات", tabs: [
+    { id: "receipts", label: "سندات القبض" },
+    { id: "payments", label: "سندات الصرف" },
+    { id: "expenses", label: "المصاريف" },
+    { id: "categories", label: "أنواع المصاريف" },
+    { id: "pnl", label: "ملخص السندات" },
+  ] },
+  { id: "receivables", label: "الذمم والكشوف", tabs: [
+    { id: "statement", label: "كشف حساب" },
+    { id: "receivables", label: "تقارير الذمم" },
+    { id: "aging", label: "أعمار الذمم" },
+  ] },
+  { id: "closing", label: "الإقفال", tabs: [{ id: "periods", label: "الإغلاق المحاسبي" }] },
 ];
+
+const TABS = TAB_GROUPS.flatMap((group) => group.tabs);
 
 const METHODS: { value: string; label: string }[] = [
   { value: "cash",     label: "نقدي" },
@@ -105,6 +115,14 @@ export default function AccountingPage({ me }: { me: AdminMe }) {
     if (target) setTab(target.id);
   }, [requested]);
   const book = BOOK_TABS.find((item) => item.id === tab);
+  const group = TAB_GROUPS.find((item) => item.tabs.some((entry) => entry.id === tab)) ?? TAB_GROUPS[0];
+  // Each group reopens on the screen that was last open in it.
+  const [lastInGroup, setLastInGroup] = useState<Record<string, Tab>>({});
+  useEffect(() => {
+    setLastInGroup((previous) => (previous[group.id] === tab ? previous : { ...previous, [group.id]: tab }));
+  }, [group.id, tab]);
+  // Chart-of-accounts edits and period closing are the main financial administrator's, as on the server.
+  const canManage = me.role.toLowerCase() === "admin";
   const related = [
     { href: "/admin/customers", label: "الزبائن", allowed: hasPerm(me, "customers") },
     { href: "/admin/suppliers", label: "الموردون", allowed: true },
@@ -113,37 +131,40 @@ export default function AccountingPage({ me }: { me: AdminMe }) {
     { href: "/admin/finance/daily-report", label: "إغلاق الصندوق اليومي", allowed: true },
   ];
   return (
-    <div className="min-w-0 space-y-4" dir="rtl">
-      <div className="flex items-center justify-between">
-        <h1 className="flex items-center gap-2 text-2xl font-bold text-foreground"><ChartNoAxesCombined className="h-6 w-6 text-primary" />لوحة الحسابات</h1>
+    <div className="ajn-dinar min-w-0 overflow-clip rounded-2xl border border-border" dir="rtl">
+      <header className="ajn-dinar-band px-4 pt-5 md:px-6">
+        <DinarGuilloche className="ajn-dinar-guilloche" />
+        <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-2">
+          <div className="min-w-0">
+            <h1 className="text-2xl font-bold md:text-[1.75rem]">الحسابات</h1>
+            <p className="ajn-dinar-band-sub mt-0.5 text-sm">الدفاتر والسندات والذمم وإقفال الفترات</p>
+          </div>
+          {tab === "overview" && <nav aria-label="الأقسام المالية المرتبطة" className="flex flex-wrap gap-x-4 gap-y-1 text-sm font-semibold">
+            {related.filter((item) => item.allowed).map((item) => <Link key={item.href} href={item.href} className="ajn-dinar-band-link">{item.label}</Link>)}
+          </nav>}
+        </div>
+        <div role="tablist" aria-label="أقسام الحسابات" className="ajn-dinar-groups mt-4 flex gap-1">
+          {TAB_GROUPS.map((item) => <button key={item.id} type="button" role="tab" aria-selected={item.id === group.id} className="ajn-dinar-group" onClick={() => setTab(lastInGroup[item.id] ?? item.tabs[0].id)}>{item.label}</button>)}
+        </div>
+      </header>
+      <div className="ajn-dinar-subnav px-2 md:px-4">
+        <div role="tablist" aria-label={group.label} className="flex gap-0.5 overflow-x-auto">
+          {group.tabs.map((item) => <button key={item.id} type="button" role="tab" aria-selected={item.id === tab} className="ajn-dinar-subtab" onClick={() => setTab(item.id)}>{item.label}</button>)}
+        </div>
       </div>
 
-      <div className="flex flex-wrap gap-2 border-b border-border/30">
-        {TABS.map(t => {
-          const Icon = t.icon;
-          const active = tab === t.id;
-          return (
-            <Button variant={active ? "secondary" : "ghost"} key={t.id} onClick={() => setTab(t.id)} aria-pressed={active}
-              className={`flex items-center gap-2 px-3 py-2 text-sm border-b-2 -mb-px transition-colors
-                ${active ? "border-primary text-primary font-medium" : "border-transparent text-muted-foreground hover:text-foreground"}`}>
-              <Icon className="w-4 h-4" />{t.label}
-            </Button>
-          );
-        })}
+      <div className="min-w-0 space-y-4 p-3 md:p-6">
+        {book && <AccountingBooksPanel view={book.id} onNavigate={setTab} canManageChart={canManage} printedBy={me.fullName || me.username} />}
+        {tab === "aging"      && <CustomerReceivableAging />}
+        {tab === "receipts"   && <ReceiptsTab />}
+        {tab === "payments"   && <PaymentsTab />}
+        {tab === "expenses"   && <ExpensesTab />}
+        {tab === "categories" && <CategoriesTab />}
+        {tab === "statement"  && <StatementTab />}
+        {tab === "receivables" && <ReceivablesTab />}
+        {tab === "pnl"        && <PnLTab />}
+        {tab === "periods"    && <AccountingPeriodPanel canManage={canManage} />}
       </div>
-      {tab === "overview" && <nav aria-label="الأقسام المالية المرتبطة" className="flex flex-wrap gap-2">
-        {related.filter((item) => item.allowed).map((item) => <Button key={item.href} asChild variant="outline" size="sm"><Link href={item.href}>{item.label}</Link></Button>)}
-      </nav>}
-
-      {book && <AccountingBooksPanel view={book.id} onNavigate={setTab} />}
-      {tab === "aging"      && <CustomerReceivableAging />}
-      {tab === "receipts"   && <ReceiptsTab />}
-      {tab === "payments"   && <PaymentsTab />}
-      {tab === "expenses"   && <ExpensesTab />}
-      {tab === "categories" && <CategoriesTab />}
-      {tab === "statement"  && <StatementTab />}
-      {tab === "receivables" && <ReceivablesTab />}
-      {tab === "pnl"        && <PnLTab />}
     </div>
   );
 }

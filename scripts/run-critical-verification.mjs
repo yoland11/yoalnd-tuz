@@ -96,6 +96,7 @@ const steps = [
   ["Credit invoices sync a valid financial payment method", "pnpm", ["run", "test:invoice-credit-sync"]],
   ["Grouped sales returns rules and contracts", "pnpm", ["run", "test:sales-returns"]],
   ["Grouped sales returns PostgreSQL integration (isolated TEST only)", "pnpm", ["run", "test:sales-returns-db"]],
+  ["Accounting books, chart hierarchy, period closing and aging PostgreSQL integration (isolated TEST only)", "pnpm", ["run", "test:accounting-db"]],
   ["Sales invoice product search", "pnpm", ["run", "test:sales-product-search"]],
   ["Kosha routed instruction persistence", "pnpm", ["run", "test:kosha-instruction-store"]],
   ["Kosha staff detail instruction redaction", "pnpm", ["run", "test:kosha-staff-detail"]],
