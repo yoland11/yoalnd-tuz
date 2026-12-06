@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { isDestructiveMigrationSql } from "./lib/migration-safety.mjs";
 
 function git(args, allowFailure = false) {
   const result = spawnSync(process.platform === "win32" ? "git.exe" : "git", args, {
@@ -47,8 +48,9 @@ const scope = process.env.AJN_CHANGE_SCOPE?.trim() || "standard";
 
 function destructiveMigration(file) {
   if (!/^lib\/db\/migrations\/.*\.sql$/i.test(file)) return false;
-  const sql = readFileSync(file, "utf8");
-  return /\b(?:DROP\s+(?:TABLE|COLUMN|INDEX|TYPE|SCHEMA)|TRUNCATE|DELETE\s+FROM|UPDATE\b|ALTER\s+TABLE[\s\S]*?\b(?:DROP\s+COLUMN|ALTER\s+COLUMN|RENAME\s+(?:COLUMN|TO)))\b/i.test(sql);
+  // Trigger event lists ("BEFORE INSERT OR UPDATE ON t") and TG_OP tests name the
+  // UPDATE event without changing rows; every UPDATE statement still counts.
+  return isDestructiveMigrationSql(readFileSync(file, "utf8"));
 }
 
 const failures = [];

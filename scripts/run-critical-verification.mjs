@@ -14,6 +14,7 @@ const steps = [
   ["Database contracts", "pnpm", ["run", "test:db-contracts"]],
   ["Production write guard", "pnpm", ["run", "test:production-lock"]],
   ["Runtime DDL protection", "pnpm", ["run", "test:no-runtime-ddl"]],
+  ["Migration safety classification (trigger event names vs real data changes)", "pnpm", ["run", "test:migration-safety"]],
   ["Database/shared-core change authorization", "pnpm", ["run", "test:critical-file-changes"]],
   ["Financial approval invariant", "pnpm", ["run", "test:financial-approval"]],
   ["Payment-state reconciliation invariant", "pnpm", ["run", "test:payment-state"]],

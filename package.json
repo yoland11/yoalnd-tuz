@@ -172,6 +172,7 @@
     "test:production-lock": "node ./scripts/test-database-write-guard.mjs",
     "test:db-contracts": "node ./scripts/run-tsx.mjs --tsconfig ./tsconfig.json ./scripts/test-db-contracts.ts",
     "test:critical-file-changes": "node ./scripts/check-critical-file-changes.mjs",
+    "test:migration-safety": "node ./scripts/test-migration-safety.mjs",
     "test:no-runtime-ddl": "node ./scripts/verify-no-runtime-ddl.mjs",
     "test:export-pdf": "node ./scripts/test-export-pdf-dependencies.mjs",
     "test:preparation-print": "node ./scripts/run-tsx.mjs --tsconfig ./tsconfig.json ./scripts/test-preparation-thermal-print.ts && node ./scripts/run-tsx.mjs --tsconfig ./tsconfig.json ./scripts/test-preparation-print-controls.tsx && node ./scripts/run-tsx.mjs --tsconfig ./tsconfig.json ./scripts/test-preparation-asset-names.ts",
