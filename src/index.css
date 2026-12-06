@@ -1839,3 +1839,279 @@ html[data-ajn-intro="skip"] .ajn-intro * { animation-play-state: paused; }
 @keyframes ajn-seal-draw { from { stroke-dashoffset: 276.5; } to { stroke-dashoffset: 0; } }
 @keyframes ajn-seal-petals { from { opacity: 0; transform: rotate(-24deg) scale(0.94); } to { opacity: 1; transform: none; } }
 @keyframes ajn-seal-core { from { opacity: 0; transform: scale(0.6); } to { opacity: 1; transform: none; } }
+
+/* =====================================================================
+   «الصندوق الرئيسي» — the master cash box (/admin/finance/master-cash)
+   The 50,000 note's page in the same dinar security print as the accounting
+   section: plum ink for the band, the balance, the active tab and the
+   controls; revenue keeps the 10,000 teal, expenses and pending approvals the
+   25,000 brown. Declared after .ajn-dinar on purpose, so it re-inks that
+   scope. Portalled dialogs add .ajn-cash-dialog next to .ajn-dinar-dialog.
+   ===================================================================== */
+.ajn-cash,
+.ajn-cash-dialog {
+  --ink-band: 311 40% 27%;
+  --ink-band-deep: 312 46% 17%;
+  --primary: 311 40% 29%;
+  --primary-foreground: 0 0% 100%;
+  --ring: 311 34% 40%;
+  --secondary: 310 18% 92%;
+  --secondary-foreground: 311 40% 24%;
+  --accent: 310 20% 91%;
+  --accent-foreground: 311 40% 24%;
+  --ajn-link: 311 40% 29%;
+  --ajn-hover: 311 34% 38%;
+  caret-color: hsl(var(--ink-plum));
+}
+[data-ajn-appearance="alt"] .ajn-cash,
+[data-ajn-appearance="alt"] .ajn-cash-dialog {
+  --ink-band: 311 38% 17%;
+  --ink-band-deep: 312 42% 10%;
+  --primary: 313 38% 68%;
+  --primary-foreground: 180 29% 6%;
+  --ring: 313 45% 72%;
+  --secondary: 312 14% 14%;
+  --secondary-foreground: 158 17% 91%;
+  --accent: 312 16% 15%;
+  --accent-foreground: 313 42% 82%;
+  --ajn-link: 313 42% 76%;
+  --ajn-hover: 313 42% 84%;
+}
+.ajn-cash { container: ajn-cash / inline-size; }
+.ajn-cash ::selection,
+.ajn-cash-dialog ::selection { background: hsl(var(--ink-plum) / 0.2); color: hsl(var(--foreground)); }
+.ajn-cash .ajn-dinar-band ::selection { background: hsl(0 0% 100% / 0.28); color: #fff; }
+.ajn-cash,
+.ajn-cash * { scrollbar-color: hsl(var(--ink-plum) / 0.38) transparent; }
+.ajn-cash ::-webkit-scrollbar-thumb { background: hsl(var(--ink-plum) / 0.32); }
+.ajn-cash .ajn-dinar-band-sub { color: hsl(310 30% 88%); }
+
+/* Band actions: hairline white on the plum band; the new financial request is the one filled button. */
+.ajn-cash-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  min-height: 2.25rem;
+  padding: 0.4rem 0.85rem;
+  border: 1px solid hsl(0 0% 100% / 0.3);
+  border-radius: 8px;
+  background: hsl(0 0% 100% / 0.05);
+  color: #fff;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background-color 150ms ease, border-color 150ms ease, transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.ajn-cash-action:disabled { cursor: not-allowed; opacity: 0.55; }
+.ajn-cash-action:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.ajn-cash-action[data-icon="true"] { width: 2.25rem; padding: 0; }
+.ajn-cash-action[data-fill="true"] { border-color: transparent; background: hsl(310 40% 97%); color: hsl(var(--ink-band-deep)); font-weight: 700; }
+@media (hover: hover) {
+  .ajn-cash-action:hover:not(:disabled) { border-color: hsl(0 0% 100% / 0.55); background: hsl(0 0% 100% / 0.13); }
+  .ajn-cash-action[data-fill="true"]:hover:not(:disabled) { border-color: transparent; background: #fff; }
+}
+
+/* The balance, printed large on the paper; available, pending and today ruled beside it. */
+.ajn-cash-hero { display: grid; gap: 1.1rem 2.5rem; padding: 1.5rem 0.75rem 0.25rem; }
+@media (min-width: 768px) { .ajn-cash-hero { padding-inline: 1.75rem; } }
+.ajn-cash-figure {
+  min-width: 0;
+  margin-top: 0.3rem;
+  color: hsl(var(--ink-plum));
+  font-size: clamp(2.25rem, 1.35rem + 4.2cqi, 3.75rem);
+  font-weight: 700;
+  line-height: 1.04;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+.ajn-cash-figure[data-negative="true"] { color: hsl(var(--ink-brown)); }
+.ajn-cash-unit { margin-inline-start: 0.2rem; color: hsl(var(--muted-foreground)); font-size: 0.34em; font-weight: 600; letter-spacing: 0; }
+.ajn-cash-ref { border-radius: 4px; color: hsl(var(--primary)); font-weight: 700; text-decoration: underline; text-decoration-color: hsl(var(--primary) / 0.35); text-underline-offset: 0.22em; }
+.ajn-cash-ref:hover { text-decoration-color: currentColor; }
+.ajn-cash-ref:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
+
+.ajn-cash-facts { display: grid; border-top: 1px solid hsl(var(--border)); }
+.ajn-cash-fact {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 1rem;
+  align-items: baseline;
+  padding: 0.7rem 0;
+  border-bottom: 1px solid hsl(var(--border));
+}
+.ajn-cash-fact > dt { grid-column: 1; color: hsl(var(--muted-foreground)); font-size: 0.8125rem; font-weight: 600; }
+.ajn-cash-fact-figure { grid-column: 2; grid-row: 1 / span 2; align-self: center; color: hsl(var(--ink, var(--foreground))); font-size: 1.125rem; font-weight: 700; line-height: 1.3; }
+.ajn-cash-fact-note { grid-column: 1; grid-row: 2; margin-top: 0.1rem; color: hsl(var(--muted-foreground)); font-size: 0.75rem; }
+.ajn-cash-fact-link { display: inline-flex; align-items: center; gap: 0.15rem; border-radius: 6px; color: inherit; text-decoration: underline; text-decoration-color: hsl(var(--ink) / 0.35); text-decoration-thickness: 1px; text-underline-offset: 0.25em; }
+.ajn-cash-fact-link:hover { text-decoration-color: currentColor; }
+.ajn-cash-fact-link:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 3px; }
+@container ajn-cash (min-width: 36rem) {
+  .ajn-cash-facts { grid-template-columns: repeat(3, minmax(0, 1fr)); border-bottom: 1px solid hsl(var(--border)); }
+  .ajn-cash-fact { display: block; padding: 0.75rem 1.1rem; border-bottom: 0; border-inline-start: 1px solid hsl(var(--border)); }
+  .ajn-cash-fact:first-child { padding-inline-start: 0; border-inline-start: 0; }
+  .ajn-cash-fact-figure { margin-top: 0.25rem; font-size: 1.25rem; }
+}
+@container ajn-cash (min-width: 56rem) {
+  .ajn-cash-hero { grid-template-columns: minmax(0, 1fr) auto; align-items: end; padding-top: 1.9rem; }
+  .ajn-cash-facts { grid-template-columns: repeat(3, minmax(8.5rem, auto)); border-block: 0; }
+  .ajn-cash-fact { padding-block: 0.1rem 0.2rem; }
+  .ajn-cash-fact:first-child { padding-inline-start: 1.4rem; border-inline-start: 1px solid hsl(var(--border)); }
+  .ajn-cash-fact:last-child { padding-inline-end: 0; }
+  .ajn-cash-fact-figure { font-size: 1.375rem; }
+}
+
+/* «سنة الصندوق»: twelve months on one scale, revenue rising in teal and expenses falling in brown
+   from one axis. Every month is a button that opens its movements; the current month is outlined in plum. */
+.ajn-year { container: ajn-year / inline-size; }
+.ajn-year-strip {
+  --half: 2.6rem;
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  margin: 0.9rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+.ajn-year-strip::before { position: absolute; inset-inline: 0; top: calc(0.35rem + var(--half)); height: 1px; background: hsl(var(--border)); content: ""; }
+.ajn-year-strip > li { min-width: 0; }
+.ajn-year-month {
+  position: relative;
+  display: grid;
+  grid-template-rows: var(--half) var(--half) auto;
+  width: 100%;
+  padding: 0.35rem 1px 0.4rem;
+  border-radius: 6px;
+  color: hsl(var(--muted-foreground));
+  transition: background-color 150ms ease, transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.ajn-year-up,
+.ajn-year-down { display: flex; justify-content: center; }
+.ajn-year-up { align-items: flex-end; padding-bottom: 1px; }
+.ajn-year-down { align-items: flex-start; padding-top: 1px; }
+.ajn-year-up > i,
+.ajn-year-down > i { display: block; width: min(62%, 1.5rem); min-width: 3px; transition: opacity 150ms ease; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.ajn-year-up > i { border-radius: 3px 3px 0 0; background: hsl(var(--ink-teal)); }
+.ajn-year-down > i { border-radius: 0 0 3px 3px; background: hsl(var(--ink-brown)); }
+.ajn-year-up > i[data-negative="true"] { background: repeating-linear-gradient(135deg, hsl(var(--ink-teal)) 0 3px, transparent 3px 6px); }
+.ajn-year-down > i[data-negative="true"] { background: repeating-linear-gradient(135deg, hsl(var(--ink-brown)) 0 3px, transparent 3px 6px); }
+.ajn-year-label { display: block; margin-top: 0.4rem; overflow: hidden; font-size: 0.6875rem; font-weight: 600; line-height: 1.2; text-align: center; white-space: nowrap; }
+.ajn-year-name,
+.ajn-year-short { display: none; }
+.ajn-year-num { font-variant-numeric: tabular-nums; }
+.ajn-year-month[aria-current="date"] { background: hsl(var(--ink-plum) / 0.05); box-shadow: inset 0 0 0 1.5px hsl(var(--ink-plum) / 0.75); color: hsl(var(--ink-plum)); }
+.ajn-year-month[aria-current="date"] .ajn-year-label { font-weight: 700; }
+.ajn-year-month[data-selected="true"] { color: hsl(var(--ink-plum)); }
+.ajn-year-month[data-selected="true"] .ajn-year-label { font-weight: 700; }
+.ajn-year-month[data-selected="true"]::after { position: absolute; inset-inline: 24%; bottom: 0.12rem; height: 2px; border-radius: 2px; background: hsl(var(--ink-plum)); content: ""; }
+.ajn-year-month:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 1px; }
+@media (hover: hover) {
+  .ajn-year-month:hover { background: hsl(var(--ink-plum) / 0.07); }
+  .ajn-year-month:not([aria-current]):hover { color: hsl(var(--foreground)); }
+  .ajn-year-strip:hover .ajn-year-month:not(:hover) :is(.ajn-year-up, .ajn-year-down) > i { opacity: 0.42; }
+}
+.ajn-year-strip:has(.ajn-year-month:focus-visible) .ajn-year-month:not(:focus-visible) :is(.ajn-year-up, .ajn-year-down) > i { opacity: 0.42; }
+@container ajn-year (min-width: 34rem) {
+  .ajn-year-strip { --half: 3.1rem; }
+  .ajn-year-month { padding-inline: 2px; }
+  .ajn-year-num { display: none; }
+  .ajn-year-short { display: inline; }
+}
+@container ajn-year (min-width: 52rem) {
+  .ajn-year-strip { --half: 3.6rem; }
+  .ajn-year-short { display: none; }
+  .ajn-year-name { display: inline; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ajn-year-up > i { transform-origin: 50% 100%; animation: ajn-year-rise 420ms cubic-bezier(0.23, 1, 0.32, 1) calc(var(--i, 0) * 18ms) both; }
+  .ajn-year-down > i { transform-origin: 50% 0; animation: ajn-year-rise 420ms cubic-bezier(0.23, 1, 0.32, 1) calc(var(--i, 0) * 18ms + 60ms) both; }
+  .ajn-cash-action:active:not(:disabled),
+  .ajn-cash-chip:active,
+  .ajn-year-month:active { transform: scale(0.97); }
+}
+@keyframes ajn-year-rise { from { transform: scaleY(0); } }
+
+/* The three tabs: ruled above and below, the active one inked plum; the pending count in brown. */
+.ajn-cash-tabs { border-top: 1px solid hsl(var(--border)); scroll-margin-top: calc(4.75rem + env(safe-area-inset-top, 0px)); }
+.ajn-cash .ajn-dinar-subtab[aria-selected="true"] { color: hsl(var(--ink-plum)); }
+.ajn-cash .ajn-dinar-subtab[aria-selected="true"]::after { background: hsl(var(--ink-plum)); }
+.ajn-cash-count { min-width: 1.3rem; padding: 0 0.35rem; border-radius: 999px; background: hsl(var(--ink-brown)); color: hsl(var(--card)); font-size: 0.6875rem; font-weight: 700; line-height: 1.3rem; text-align: center; font-variant-numeric: tabular-nums; }
+@media (max-width: 520px) {
+  .ajn-cash-tabs .ajn-dinar-subtab { flex: 1 0 auto; justify-content: center; padding-inline: 0.5rem; }
+}
+
+/* Ruled figure rows (ledger and approval totals): hairlines between the figures, an ink tick before each label. */
+.ajn-cash-ruled {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  overflow: hidden;
+  border: 1px solid hsl(var(--border));
+  border-radius: 10px;
+  background: hsl(var(--border));
+}
+.ajn-cash-ruled > div { min-width: 0; padding: 0.7rem 0.95rem; background: hsl(var(--card)); }
+.ajn-cash-ruled > div:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.ajn-cash-ruled dt { display: flex; align-items: center; gap: 0.4rem; }
+.ajn-cash-ruled dt::before { width: 0.45rem; height: 0.45rem; flex: none; border-radius: 999px; background: hsl(var(--ink)); content: ""; }
+@container ajn-cash (min-width: 40rem) {
+  .ajn-cash-ruled { grid-template-columns: repeat(var(--ruled-cols, 4), minmax(0, 1fr)); }
+  .ajn-cash-ruled > div:last-child:nth-child(odd) { grid-column: auto; }
+}
+
+/* Ledger filters straight on the paper: two columns on a phone, four, then six with the search widest. */
+.ajn-cash-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.75rem; }
+.ajn-cash-field { display: grid; align-content: start; gap: 0.3rem; min-width: 0; color: hsl(var(--muted-foreground)); font-size: 0.75rem; font-weight: 600; }
+.ajn-cash-field:first-child,
+.ajn-cash-field[data-size="wide"] { grid-column: 1 / -1; }
+@container ajn-cash (min-width: 40rem) {
+  .ajn-cash-filters { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .ajn-cash-field:first-child { grid-column: auto; }
+  .ajn-cash-field[data-size="mid"] { grid-column: span 2; }
+}
+@container ajn-cash (min-width: 62rem) {
+  .ajn-cash-filters { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .ajn-cash-field[data-size="wide"] { grid-column: span 4; }
+}
+.ajn-cash-note { border: 1px solid hsl(var(--ink-plum) / 0.26); border-radius: 10px; background: hsl(var(--ink-plum) / 0.05); }
+
+/* Approval filters: pressed chip filled in plum, its count riding inside. */
+.ajn-cash-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 2.25rem;
+  padding-block: 0.3rem;
+  padding-inline: 0.8rem 0.45rem;
+  border: 1px solid hsl(var(--border));
+  border-radius: 999px;
+  background: hsl(var(--card));
+  color: hsl(var(--foreground));
+  font-size: 0.8125rem;
+  font-weight: 600;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease, transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.ajn-cash-chip:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
+.ajn-cash-chip[aria-pressed="true"] { border-color: hsl(var(--ink-plum)); background: hsl(var(--ink-plum)); color: hsl(var(--card)); }
+.ajn-cash-chip-count { min-width: 1.35rem; padding: 0 0.35rem; border-radius: 999px; background: hsl(var(--muted)); color: hsl(var(--muted-foreground)); font-size: 0.6875rem; font-weight: 700; line-height: 1.35rem; text-align: center; font-variant-numeric: tabular-nums; }
+.ajn-cash-chip[aria-pressed="true"] .ajn-cash-chip-count { background: hsl(var(--card) / 0.2); color: inherit; }
+@media (hover: hover) {
+  .ajn-cash-chip:not([aria-pressed="true"]):hover { border-color: hsl(var(--ink-plum) / 0.45); color: hsl(var(--ink-plum)); }
+}
+
+/* Figure pairs in the overview sheets stay two-up on a phone (the admin collapses .grid-cols-2 below 480px). */
+.ajn-cash-pairs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.75rem 1rem; }
+.ajn-cash-pairs > .col-span-2 { grid-column: 1 / -1; }
+
+/* On a phone or a narrow window the ledger and the approvals become one card per movement, so «اعتماد» never sits off-screen. */
+.ajn-cash-cards { margin: 0; padding: 0; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 10px; background: hsl(var(--card)); list-style: none; }
+.ajn-cash-card { padding: 0.8rem 0.9rem 0.85rem; }
+.ajn-cash-card + .ajn-cash-card { border-top: 1px solid hsl(var(--border)); }
+.ajn-cash-cards-total { margin-top: 0.6rem; color: hsl(var(--muted-foreground)); font-size: 0.75rem; line-height: 1.7; }
+/* 51rem: the narrowest page where both tables fit without sideways scrolling and the description keeps ~110px. */
+@container ajn-cash (width < 51rem) { .ajn-cash-wide { display: none; } }
+@container ajn-cash (width >= 51rem) { .ajn-cash-narrow { display: none; } }
+
+/* Transaction detail: the amount in its direction's ink, and the inline reason panel for cancel and reverse. */
+.ajn-cash-detail-figure { font-size: clamp(1.75rem, 1.4rem + 1.6vw, 2.35rem); font-weight: 700; line-height: 1.1; letter-spacing: -0.015em; font-variant-numeric: tabular-nums; }
+.ajn-cash-ask { padding: 1rem; border: 1px solid hsl(var(--destructive) / 0.3); border-radius: 10px; background: hsl(var(--destructive) / 0.04); }
