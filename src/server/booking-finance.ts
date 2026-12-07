@@ -1,5 +1,7 @@
 import { sql } from "drizzle-orm";
 import { db } from "@workspace/db";
+import { recordedWorkspaceProductCharge, workspaceProductLineAmount } from "@/lib/booking-workspace-pricing";
+export { bookingTotalWithProductCharge, workspaceProductLineAmount } from "@/lib/booking-workspace-pricing";
 
 /**
  * ajn-booking-finance — the ONE authoritative, read-only financial summary for a
@@ -51,20 +53,6 @@ function num(value: unknown): number {
 
 export function round2(value: number): number {
   return Math.round((Number.isFinite(value) ? value : 0) * 100) / 100;
-}
-
-/** Replace only the workspace product charge inside the current, net booking total. */
-export function bookingTotalWithProductCharge(total: number, previous: number, next: number) {
-  const cents = Math.round(total * 100) - Math.round(previous * 100) + Math.round(next * 100);
-  return Math.max(0, cents) / 100;
-}
-
-export function workspaceProductLineAmount(line: { quantity: number; unitPrice: number; discount: number }) {
-  const mills = Math.round(line.quantity * 1000);
-  const price = BigInt(Math.round(line.unitPrice * 100));
-  const discount = BigInt(Math.round(line.discount * 100));
-  const total = (price * BigInt(mills) + 500n) / 1000n - discount;
-  return total > 0n ? Number(total) / 100 : 0;
 }
 
 /**
@@ -162,13 +150,16 @@ export async function getBookingFinancialSummary(
     if (!row) return null;
     const details = (row.custom_fields ?? {}) as Record<string, any>;
     const ops = (details.bookingOperations ?? {}) as Record<string, any>;
-    const products = await bookingProductCharges("service_order", id, (ops.productMeta ?? {}) as Record<string, any>, executor);
     const paid = await bookingApprovedPaid("service_order", id, executor);
-    if (ops.workspaceProductChargeIncluded === true) {
+    const recorded = recordedWorkspaceProductCharge(ops.productCharges);
+    // Legacy workspace writes already recorded which product charge was billed.
+    // Keep the contract total (including any subsequent discounts or edits).
+    if (recorded !== null) {
       const total = Math.max(0, num(row.total_amount));
       const derived = deriveBookingFinal({ baseBookingAmount: total, persistedTotal: total, products: 0, paid });
-      return { source, id, ...derived, base: round2(Math.max(0, total - products)), products };
+      return { source, id, ...derived, base: round2(total - recorded), products: recorded };
     }
+    const products = await bookingProductCharges("service_order", id, (ops.productMeta ?? {}) as Record<string, any>, executor);
     const derived = deriveBookingFinal({
       baseBookingAmount: ops.baseBookingAmount != null ? num(ops.baseBookingAmount) : null,
       persistedTotal: num(row.total_amount),
@@ -192,11 +183,11 @@ export async function getBookingFinancialSummary(
   const storedTotal = Math.max(0, num(row.total_amount));
   const paid = await bookingApprovedPaid("kosha_booking", id, executor);
   const productsTotal = round2(num(row.products_total));
-  if (ops.workspaceProductChargeIncluded === true) {
-    const workspaceProducts = await bookingProductCharges("kosha_booking", id, (ops.productMeta ?? {}) as Record<string, any>, executor);
-    const products = round2(productsTotal + workspaceProducts);
+  const recorded = recordedWorkspaceProductCharge(ops.productCharges);
+  if (recorded !== null) {
+    const products = round2(productsTotal + recorded);
     const derived = deriveBookingFinal({ baseBookingAmount: storedTotal, persistedTotal: storedTotal, products: 0, paid });
-    return { source, id, ...derived, base: round2(Math.max(0, storedTotal - products)), products };
+    return { source, id, ...derived, base: round2(storedTotal - products), products };
   }
   const base =
     pricing.totalAmount != null

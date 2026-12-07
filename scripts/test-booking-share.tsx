@@ -94,7 +94,9 @@ assert.deepEqual(selectedFields.sort(),["department","fullName","id","jobTitle",
 assert.equal(limit,500);assert.equal(directory.headers.get("Cache-Control"),"private, no-store");
 await assert.rejects(new AsyncFunction("db","staffTable","eq","asc","json",body)({select(){throw Error("database unavailable")}},table,()=>null,()=>null,()=>null),/database unavailable/);
 const productsStart = api.indexOf('if (resource === "products")'), productsBodyStart = api.indexOf("const items = await bookingOperationProducts(reference);",productsStart);
-const productsBody = api.slice(productsBodyStart,api.indexOf("return json({",productsBodyStart));
+const productsProjectionEnd = api.indexOf("const subtotal =", productsBodyStart);
+assert.ok(productsProjectionEnd > productsBodyStart && productsProjectionEnd < api.indexOf("return json({", productsBodyStart));
+const productsBody = api.slice(productsBodyStart, productsProjectionEnd);
 const esbuild=createRequire(realpathSync(resolve("lib/db/node_modules/tsx/package.json")))("esbuild");
 const projectionCode=esbuild.transformSync(`export async function project(req,reference,bookingOperationProducts,bookingServiceProductPhotos){${productsBody}return visibleItems;}`,{loader:"ts",format:"cjs"}).code;
 const projectionModule={exports:{} as any};new Function("module","exports",projectionCode)(projectionModule,projectionModule.exports);

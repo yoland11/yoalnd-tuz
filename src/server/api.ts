@@ -71,6 +71,7 @@ import { readBookingResourceWindow,bookingResourceOccupancy,bookingResourceSpan,
 import { getLoadingView, runLoadingRequest } from "./booking-loading";
 import { BookingProfitabilityError, getBookingProfitability } from "./booking-profitability";
 import { bookingApprovedPaid, bookingTotalWithProductCharge, getBookingFinancialSummary, workspaceProductLineAmount } from "./booking-finance";
+import { recordedWorkspaceProductCharge } from "@/lib/booking-workspace-pricing";
 import { BookingBulkError, runBookingBulkOperation } from "./booking-bulk-operations";
 import { applyPreparationMetadataPatch } from "./booking-preparation-patch";
 import { PreparationAssignmentError } from "./booking-preparation-assignment";
@@ -33319,6 +33320,23 @@ type WorkspaceProductChange =
   | { action: "reserve"; items: z.infer<typeof BookingProductLinesSchema>["items"] }
   | { action: "release" | "consume" };
 
+function hasOriginalBookingBilling(details: Record<string, any>) {
+  const source = String(details.sourceType ?? details.bookingSource ?? "");
+  return ["sales_invoice", "store", "order", "rental", "rental_order"].includes(source) ||
+    Boolean(details.salesInvoiceId || details.storeOrderId || details.rentalOrderId);
+}
+
+function workspaceProductBilling(reference: BookingOperationsReference, lineSubtotal: number) {
+  const total = money(reference.row.totalAmount);
+  const paid = money(reference.row.paidAmount ?? reference.row.depositAmount);
+  const charged = recordedWorkspaceProductCharge(reference.operations.productCharges);
+  return {
+    total, paid, remaining: money(reference.row.remainingAmount ?? Math.max(0, total - paid)),
+    charged: charged ?? (lineSubtotal === 0 ? 0 : null),
+    originalBilling: hasOriginalBookingBilling(reference.details),
+  };
+}
+
 async function changeWorkspaceBookingProducts(reference: BookingOperationsReference, auth: AdminUser, change: WorkspaceProductChange) {
   await ensureVariantTables();
   if (change.action !== "reserve") await ensureStockTrackingTables();
@@ -33360,9 +33378,7 @@ async function changeWorkspaceBookingProducts(reference: BookingOperationsRefere
     if (productCharges !== priorCharge && priorCharge > total)
       throw new CheckoutError("قيمة خصم هذا الحجز تحتاج مراجعة قبل تغيير مبلغ المنتجات", 409);
     if (repriced) {
-      const billing = String(details.sourceType ?? details.bookingSource ?? "");
-      if (["sales_invoice", "store", "order", "rental", "rental_order"].includes(billing) ||
-          details.salesInvoiceId || details.storeOrderId || details.rentalOrderId)
+      if (hasOriginalBookingBilling(details))
         throw new CheckoutError("مبلغ هذا الحجز تابع للمستند الأصلي. عدّل المنتجات في الفاتورة أو الطلب المرتبط", 409);
       const approved = await bookingApprovedPaid(entityType, id, tx);
       if (paid !== Math.min(total, approved))
@@ -35096,14 +35112,15 @@ async function handleBookingOperations(
         const byProduct = new Map(photos.map(photo => [photo.productId, photo.imageUrl]));
         visibleItems = items.map((item: any) => ({ ...item, imageUrl: byProduct.get(item.productId) ?? null }));
       }
+      const subtotal = money(items.filter((item: any) => item.status !== "released")
+        .reduce((sum: number, item: any) => sum + item.total, 0));
       return json({
         items: visibleItems,
         stage:
           reference.operations.productsStage ??
           (items.length ? "reserved" : "draft"),
-        subtotal: items
-          .filter((item: any) => item.status !== "released")
-          .reduce((sum: number, item: any) => sum + item.total, 0),
+        subtotal,
+        ...(can("booking_finance_view") ? { billing: workspaceProductBilling(reference, subtotal) } : {}),
       });
     }
     if (method === "PUT" || method === "POST") {
@@ -36585,9 +36602,11 @@ async function handleBookingOperations(
     const paid = Number(
       reference.row.paidAmount ?? reference.row.depositAmount ?? 0,
     );
-    const productCharges = products
+    const productLineSubtotal = money(products
       .filter((item: any) => item.status !== "released")
-      .reduce((sum: number, item: any) => sum + item.total, 0);
+      .reduce((sum: number, item: any) => sum + item.total, 0));
+    const productBilling = workspaceProductBilling(reference, productLineSubtotal);
+    const productCharges = productBilling.charged;
     const damageCharges = assets.reduce(
       (sum: number, item: any) => sum + Number(item.estimatedCost ?? 0),
       0,
@@ -36606,6 +36625,7 @@ async function handleBookingOperations(
       paid,
       remaining: Number(reference.row.remainingAmount ?? Math.max(0, total - paid)),
       productCharges,
+      productLineSubtotal,
       damageCharges,
       finalAmount,
       estimatedCost,

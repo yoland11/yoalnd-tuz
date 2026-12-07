@@ -2,13 +2,15 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import ts from "typescript";
-import { bookingTotalWithProductCharge, workspaceProductLineAmount } from "../src/server/booking-finance";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { bookingTotalWithProductCharge, getBookingFinancialSummary, workspaceProductLineAmount } from "../src/server/booking-finance";
 
 const text = readFileSync("src/server/api.ts", "utf8");
 const source = ts.createSourceFile("api.ts", text, ts.ScriptTarget.ES2022, true);
 const handler = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "changeWorkspaceBookingProducts");
-assert.ok(handler);
-const implementation = ts.transpileModule(handler.getText(source), {
+const billingOwner = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "hasOriginalBookingBilling");
+assert.ok(handler && billingOwner);
+const implementation = ts.transpileModule([billingOwner.getText(source), handler.getText(source)].join("\n"), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText;
 
@@ -129,4 +131,26 @@ for (const sourceType of ["kosha", "service"]) {
   assert.equal(holds.length, 0);
 }
 
+const sqlDialect = new PgDialect();
+for (const kind of ["service", "kosha"] as const) {
+  const currentOps = { baseBookingAmount: 175000, productCharges: 41000 };
+  const data = kind === "service"
+    ? { total_amount: "205000", custom_fields: { bookingOperations: currentOps } }
+    : { total_amount: "205000", products_total: "12000", booking_details: { pricing:{totalAmount: 175000}, bookingOperations: currentOps } };
+  const summary = await getBookingFinancialSummary(kind, 7, {
+    execute: async (query) => {
+      const sql = sqlDialect.sqlToQuery(query).sql.trim();
+      if (sql.startsWith("WITH direct")) return {rows:[{paid: "205000"}]};
+      if (sql.startsWith("SELECT total_amount")) return {rows:[data]};
+      assert.fail("a recorded product charge must use the booked amount without re-pricing inventory");
+    },
+  });
+  assert.ok(summary);
+  assert.equal(summary.products, kind === "service" ? 41000 : 53000);
+  assert.equal(summary.base + summary.products, 205000);
+  assert.equal(summary.finalTotal, 205000, "a prior discount or price edit must not become a different contract balance");
+  assert.equal(summary.remaining, 0);
+}
+
 console.log("PASS workspace product charges: original booking/cash identity, reserve/release, no double-charge retry, atomic rollback, older unexplained payment and invoice ownership (controlled IO)");
+console.log("PASS legacy product totals honor the recorded booking balance and show the matching charge breakdown");
