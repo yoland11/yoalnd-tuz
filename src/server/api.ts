@@ -551,7 +551,8 @@ import {
   readPreparationAvailability,
 } from "@/server/preparation-requests";
 import { appendManualPreparationItems, classifyDepartment, preparationItemsHash } from "@/server/booking-preparation";
-import { handleBookingDetails, handleBookingTemplates } from "@/server/booking-details";
+import { bookingInvoiceDetails, handleBookingDetails, handleBookingTemplates } from "@/server/booking-details";
+import { bookingInvoicePayments } from "@/server/booking-invoice-payments";
 import {
   assetSaleEligibility,
   calculateAssetSaleOutcome,
@@ -55682,6 +55683,12 @@ async function handleAdmin(
           ]
         : [];
       const qr = await ensureQrForEntity("kosha_booking", booking, req);
+      // The comprehensive invoice: customer-visible components, approved design, terms and the
+      // approved payments (read-only; paid/remaining stay the booking's reconciled totals).
+      const [koshaInvoiceDetails, koshaPayments] = await Promise.all([
+        bookingInvoiceDetails("kosha", booking.id),
+        bookingInvoicePayments(db as any, "kosha_booking", booking.id, Number(formatted.totalAmount ?? 0)),
+      ]);
       return json({
         kind: "kosha",
         sourceType: "kosha_booking",
@@ -55794,6 +55801,8 @@ async function handleAdmin(
           ).map((item) => (koshaExtras.length ? { ...item, group: INVOICE_GROUPS.services } : item)),
           ...koshaExtras,
         ],
+        invoiceDetails: koshaInvoiceDetails,
+        payments: koshaPayments,
         qr,
         createdAt: formatted.createdAt,
       });
@@ -55874,6 +55883,10 @@ async function handleAdmin(
         assets: operationAssets,
       });
       const qr = await ensureQrForEntity("service_order", booking, req);
+      const [serviceInvoiceDetails, servicePayments] = await Promise.all([
+        bookingInvoiceDetails("service", booking.id),
+        bookingInvoicePayments(db as any, "service_order", booking.id, price),
+      ]);
       return json({
         kind: "booking",
         id: booking.id,
@@ -55905,6 +55918,8 @@ async function handleAdmin(
         items: invoice.items,
         // Σ lines − discount = the stored booking total.
         invoiceSummary: { subtotal: invoice.subtotal, discount: invoice.discount, total: invoice.total },
+        invoiceDetails: serviceInvoiceDetails,
+        payments: servicePayments,
         qr,
         createdAt: booking.createdAt.toISOString(),
       });

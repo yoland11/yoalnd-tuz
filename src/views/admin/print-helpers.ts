@@ -1654,6 +1654,79 @@ export function luxuryWeddingInvoiceCss() {
 }
 
 /** Print the current document only after every logo/QR/decorative image settles. */
+/**
+ * The comprehensive booking invoice (on top of luxuryWeddingInvoiceCss): fixed A4 sheets laid
+ * out one after another in .wi-pages, a slim header on continuation pages, grouped booking lines
+ * with design specifications, the payments table and notes. Scoped so store-order invoices keep
+ * their single sheet unchanged.
+ */
+export function bookingInvoiceCss() {
+  return `
+    .wi-pages { width:216mm; margin:0 auto; }
+    .wi-pages .wedding-invoice-bleed { height:calc(303mm - 1px); min-height:0; }
+    .wi-pages .wedding-invoice { height:calc(297mm - 1px); min-height:0; }
+    .wi-pages .wi-content { height:274mm; min-height:0; }
+    .wi-pages .wi-content > * { flex-shrink:0; }
+    /* Each sheet starts its own page (print, and the PDF exporter's CSS page breaks). */
+    .wi-pages > .wedding-invoice-bleed + .wedding-invoice-bleed { break-before:page; page-break-before:always; }
+    .wi-tail { margin-top:auto; }
+    .wi-tail .wi-signatures { margin-top:0; padding-top:3mm; }
+    .wi-page-foot { position:absolute; z-index:4; left:0; right:0; bottom:3.2mm; display:flex; justify-content:center; gap:2mm; color:#8a653d; font-size:6.4px; font-weight:700; }
+    .wi-page-foot:empty { display:none; }
+    .wi-cont-head { display:grid; grid-template-columns:1fr auto 1fr; align-items:center; gap:4mm; padding:0 1mm 2.6mm; border-bottom:.25mm solid rgba(198,149,63,.7); }
+    .wch-brand { display:flex; align-items:center; gap:2.2mm; }
+    .wch-medal { width:13mm; height:13mm; padding:.6mm; box-shadow:none; }
+    .wch-brand b { display:block; color:#6b1426; font-size:9.5px; font-weight:800; line-height:1.2; }
+    .wch-brand small { display:block; color:#94692a; font:700 6.5px "Playfair Display",Georgia,serif; letter-spacing:.3em; direction:ltr; text-align:right; }
+    .wch-title { display:flex; flex-direction:column; align-items:center; gap:.6mm; padding:1.4mm 6mm; border:.25mm solid #d8b46c; border-radius:4mm; color:#fff4e2; background:linear-gradient(90deg,#4a0b18 0%,#7d1b30 55%,#4a0b18 100%); }
+    .wch-title span { font-size:9px; font-weight:800; line-height:1.1; }
+    .wch-title bdi { color:#f1d79c; font:700 7px ui-monospace,Consolas,monospace; letter-spacing:.12em; }
+    .wch-meta { display:flex; flex-direction:column; align-items:flex-end; gap:.4mm; text-align:left; }
+    .wch-meta b { color:var(--wi-ink); font-size:8.6px; font-weight:800; }
+    .wch-meta span { color:#865666; font-size:6.8px; font-weight:700; }
+    .wch-meta em { color:#8a653d; font-size:6.6px; font-style:normal; font-weight:800; }
+    table.wi-full { font-size:7.4px; background:#fffefb; }
+    .wi-full td { padding:1mm 1mm; vertical-align:middle; line-height:1.45; }
+    .wi-full th { padding:1.5mm 1mm; line-height:1.3; }
+    .wi-full .amt { direction:ltr; unicode-bidi:isolate; white-space:nowrap; font-variant-numeric:tabular-nums; }
+    .wi-full tr.wi-group td:before { content:none; }
+    .wi-full tr.wi-group td { padding:1.1mm 2.2mm; font-size:7.8px; line-height:1.4; }
+    .wg { display:flex; align-items:baseline; gap:2.4mm; }
+    .wg-title { display:flex; align-items:baseline; gap:1.6mm; min-width:0; }
+    .wg-title i { color:var(--wi-gold); font-style:normal; }
+    .wg-title small { color:#8a653d; font-size:6.8px; font-weight:700; }
+    .wg-total { margin-inline-start:auto; color:#6b1426; font-size:8.2px; font-weight:800; white-space:nowrap; }
+    .wi-full tr.wi-spec td { padding:1.3mm 2.2mm 1.5mm; text-align:right; background:#fffdf8 !important; border-inline-start:0; }
+    .ws-label { display:block; margin-bottom:1.1mm; color:#923e57; font-size:6.6px; font-weight:800; }
+    .ws-chips { display:flex; flex-wrap:wrap; gap:1.1mm 1.3mm; margin:0; padding:0; list-style:none; }
+    .ws-chips li { display:inline-flex; align-items:center; gap:1mm; padding:.5mm 1.8mm; border:.15mm solid rgba(198,149,63,.55); border-radius:3mm; background:#fff; font-size:6.8px; font-weight:700; color:var(--wi-ink); }
+    .ws-chips em { color:#865666; font-style:normal; font-weight:700; }
+    .ws-chips em:after { content:":"; color:#a07a4a; }
+    .ws-long { display:grid; grid-template-columns:1fr 1fr; gap:1mm 4mm; margin:1.4mm 0 0; }
+    .ws-long div { display:flex; gap:1.3mm; font-size:6.8px; line-height:1.5; }
+    .ws-long dt { flex:none; color:#865666; font-weight:800; }
+    .ws-long dt:after { content:":"; color:#a07a4a; }
+    .ws-long dd { margin:0; color:var(--wi-ink); font-weight:600; }
+    .wc { display:inline-flex; align-items:center; gap:.9mm; white-space:nowrap; }
+    .wc i { display:inline-block; width:2.4mm; height:2.4mm; border-radius:50%; border:.15mm solid rgba(77,48,56,.35); }
+    .wi-full td.strong { font-weight:800; color:#4a0b18; }
+    .wi-full tr.is-included td { color:#6f5a5f; }
+    .wi-full td.included { color:#8a653d; font-size:6.6px; font-weight:700; }
+    .wi-pay tfoot td { padding:1.6mm 2mm; text-align:right; color:#6b1426; background:linear-gradient(90deg,rgba(248,223,227,.6),rgba(255,243,231,.35)); border-top:.2mm solid rgba(198,149,63,.55); font-weight:800; }
+    .wi-pay tfoot td.num { text-align:center; }
+    .wi-pay tfoot tr.wi-pay-note td { padding:1.1mm 2mm; color:#865666; background:#fffdf8; font-size:6.8px; font-weight:700; }
+    .wi-summary-grid.wi-dyn .wi-summary-cell b { font-size:8.6px; }
+    .wi-notes { display:grid; grid-template-columns:1fr 1.25fr; gap:3mm; margin-top:3.4mm; }
+    .wi-notes.single { grid-template-columns:1fr; }
+    .wi-note-card { padding:2.4mm 3mm; border:.2mm solid rgba(198,149,63,.55); border-radius:3mm; background:rgba(255,255,255,.8); }
+    .wi-note-card h3 { display:flex; align-items:baseline; gap:1.6mm; margin:0 0 1.2mm; color:var(--wi-rose); font-size:8px; font-weight:800; }
+    .wi-note-card h3 small { color:#a78470; font:600 5.6px "Playfair Display",Cairo,serif; letter-spacing:.05em; }
+    .wi-note-card ul,.wi-note-card ol { margin:0; padding-inline-start:4mm; color:var(--wi-ink); font-size:6.9px; line-height:1.65; }
+    .wi-note-card li::marker { color:var(--wi-gold); font-weight:800; }
+    @media screen { .wedding-invoice-stage .wi-pages > .wedding-invoice-bleed + .wedding-invoice-bleed { margin-top:20px; } }
+  `;
+}
+
 export async function printDocumentWhenImagesReady(
   root: ParentNode = document,
 ) {

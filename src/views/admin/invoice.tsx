@@ -11,7 +11,9 @@ import { formatIraqiPhone } from "@/lib/phone";
 import { handleDefaultLogoError, logoSrc, usePublicSettings, type PublicSettings } from "@/lib/public-settings";
 import { downloadElementPdf } from "@/lib/pdf";
 import { shortBookingNumber } from "@/lib/booking-number";
-import { luxuryWeddingInvoiceCss, printDocumentWhenImagesReady } from "./print-helpers";
+import { bookingInvoiceCss, luxuryWeddingInvoiceCss, printDocumentWhenImagesReady } from "./print-helpers";
+import { BOOKING_SERVICE_GROUPS, PRESET_COLORS, serviceGroupLabel } from "@/lib/booking-details";
+import { INVOICE_GROUPS } from "@/lib/booking-invoice-lines";
 import { formatCurrency } from "@/lib/money";
 
 type InvoiceData = Record<string, any>;
@@ -44,6 +46,10 @@ export default function Invoice() {
   const autoPrint = searchParams.get("print") === "1";
   const autoDownload = searchParams.get("pdf") === "1";
   const id = params?.id ? Number(params.id) : 0;
+  // Bookings print the comprehensive multi-page invoice; store orders keep the single sheet.
+  const isBooking = type === "kosha" || type === "booking";
+  const [pageCount, setPageCount] = useState(0);
+  const layoutReady = !isBooking || pageCount > 0;
   const [data, setData] = useState<InvoiceData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -90,25 +96,26 @@ export default function Invoice() {
   }, [settings?.website]);
 
   const model = useMemo(() => data ? invoiceModel(data) : null, [data]);
-  const pdfSheet = () => sheetRef.current?.querySelector<HTMLElement>(".wedding-invoice-bleed") ?? sheetRef.current;
+  // A booking's sheets are laid out into one container (no gaps between them); an order is one sheet.
+  const pdfSheet = () => isBooking ? sheetRef.current : sheetRef.current?.querySelector<HTMLElement>(".wedding-invoice-bleed") ?? sheetRef.current;
 
   useEffect(() => {
-    if (!autoPrint || !data || !model || !sheetRef.current || autoPrintStarted.current) return;
+    if (!autoPrint || !data || !model || !sheetRef.current || !layoutReady || autoPrintStarted.current) return;
     autoPrintStarted.current = true;
     const timer = window.setTimeout(() => void printDocumentWhenImagesReady(sheetRef.current || document), 120);
     return () => window.clearTimeout(timer);
-  }, [autoPrint, data, model]);
+  }, [autoPrint, data, model, layoutReady]);
 
   useEffect(() => {
-    if (!autoDownload || !data || !model || !sheetRef.current || autoDownloadStarted.current) return;
+    if (!autoDownload || !data || !model || !sheetRef.current || !layoutReady || autoDownloadStarted.current) return;
     autoDownloadStarted.current = true;
     const timer = window.setTimeout(() => void downloadPdf(), 180);
     return () => window.clearTimeout(timer);
-  }, [autoDownload, data, model]);
+  }, [autoDownload, data, model, layoutReady]);
 
   async function downloadPdf() {
     const sheet = pdfSheet();
-    if (!sheet || !data) return;
+    if (!sheet || !data || !layoutReady) return;
     setDownloading(true);
     try { await downloadElementPdf(sheet, `ajn-event-invoice-${displayNumber || data.trackingCode || data.id}.pdf`, { format: [216, 303], margin: 0, scale: 3.125, pagebreakMode: ["css", "legacy"] }); toast.success("تم حفظ ملف PDF كاملاً"); }
     catch (cause) { toast.error(cause instanceof Error ? cause.message : "تعذر إنشاء ملف PDF"); }
@@ -123,11 +130,13 @@ export default function Invoice() {
     <div className="print:hidden sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 border-b border-border/40 bg-card/95 px-4 py-3 backdrop-blur">
       <a href="/admin/dashboard" className="inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground"><ArrowRight className="h-4 w-4" />العودة</a>
       <div className="flex items-center gap-2 text-xs text-muted-foreground"><ShieldCheck className="h-4 w-4 text-emerald-600" />A4 + نزف 3 مم · جودة 300 DPI</div>
-      <div className="flex gap-2"><Button variant="ghost" onClick={downloadPdf} disabled={downloading} className="inline-flex items-center gap-2 rounded-lg border border-border/60 px-3 py-2 text-sm font-semibold hover:bg-muted disabled:opacity-60">{downloading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}{downloading ? "جارٍ إنشاء PDF" : "PDF للطباعة"}</Button><Button variant="ghost" onClick={() => printDocumentWhenImagesReady(sheetRef.current || document)} className="inline-flex items-center gap-2 rounded-lg bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground"><Printer className="h-4 w-4" />طباعة الفاتورة</Button></div>
+      <div className="flex gap-2"><Button variant="ghost" onClick={downloadPdf} disabled={downloading || !layoutReady} className="inline-flex items-center gap-2 rounded-lg border border-border/60 px-3 py-2 text-sm font-semibold hover:bg-muted disabled:opacity-60">{downloading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}{downloading ? "جارٍ إنشاء PDF" : "PDF للطباعة"}</Button><Button variant="ghost" disabled={!layoutReady} onClick={() => printDocumentWhenImagesReady(sheetRef.current || document)} className="inline-flex items-center gap-2 rounded-lg bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground"><Printer className="h-4 w-4" />طباعة الفاتورة</Button></div>
     </div>
     {data.financiallyReversed && <div className="print:hidden border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-center text-sm font-semibold text-destructive">تم عكس الأثر المالي لهذه الفاتورة.</div>}
-    <div className="wedding-invoice-stage"><div ref={sheetRef}><WeddingInvoice data={data} model={model} settings={settings} websiteQr={websiteQr} displayNumber={displayNumber} /></div></div>
-    <style>{luxuryWeddingInvoiceCss()}</style>
+    {isBooking
+      ? <div className="wedding-invoice-stage"><BookingInvoice data={data} model={model} settings={settings} websiteQr={websiteQr} displayNumber={displayNumber} pagesRef={sheetRef} onPaginated={setPageCount} /></div>
+      : <div className="wedding-invoice-stage"><div ref={sheetRef}><WeddingInvoice data={data} model={model} settings={settings} websiteQr={websiteQr} displayNumber={displayNumber} /></div></div>}
+    <style>{luxuryWeddingInvoiceCss()}{isBooking ? bookingInvoiceCss() : ""}</style>
   </div>;
 }
 
@@ -211,6 +220,265 @@ function WeddingInvoice({ data, model, settings, websiteQr, displayNumber }: { d
   </article>;
 }
 
+// ------------------------------------------------------------------ comprehensive booking invoice
+
+type BookingSpec = { key: string; label: string; kind: string; value: string };
+type BookingLine = { key: string; name: string; details: string; color: string; quantity: number; unitPrice: number; amount: number; includedLabel?: string };
+type BookingGroup = { title: string; lines: BookingLine[]; total: number; specs: BookingSpec[] };
+type BookingPayment = { id: number; date: string | null; number: string; paymentMethod: string | null; description: string | null; receivedBy: string | null; amount: number };
+
+const KOSHA_GROUP = "الكوشة والتنسيق";
+const lineCount = (count: number) => (count === 1 ? "بند واحد" : count === 2 ? "بندان" : count <= 10 ? `${count} بنود` : `${count} بنداً`);
+const colorHex = (value: string) => value.match(/#[0-9a-f]{3,8}/i)?.[0] ?? PRESET_COLORS.find((color) => color.name === value.trim())?.hex ?? null;
+const methodLabel = (value: unknown) => { const method = String(value ?? "").trim(); return method ? PAYMENT_METHOD_LABELS[method.toLowerCase()] ?? method : "—"; };
+
+/**
+ * Everything the booking holds, in one list of groups: the priced invoice lines (Σ − discount =
+ * the booking total), then the customer-visible components as «ضمن…» lines that never change the
+ * sums, and the approved design specifications on the kosha group.
+ */
+function bookingInvoiceGroups(data: InvoiceData, model: ReturnType<typeof invoiceModel>) {
+  const kosha = data.kind === "kosha";
+  const details = data.invoiceDetails && typeof data.invoiceDetails === "object" ? data.invoiceDetails : {};
+  const groups = new Map<string, BookingGroup>();
+  const groupOf = (title: string) => {
+    let group = groups.get(title);
+    if (!group) groups.set(title, (group = { title, lines: [], total: 0, specs: [] }));
+    return group;
+  };
+  model.items.forEach((item, index) => {
+    const group = groupOf(item.group || (kosha ? KOSHA_GROUP : INVOICE_GROUPS.services));
+    const about = has(item.description) ? item.description : has(item.category) ? item.category : "";
+    group.lines.push({
+      key: `line-${item.id ?? index}`, name: item.name, details: [about, item.discount > 0 ? `خصم ${formatCurrency(item.discount)}` : ""].filter(Boolean).join(" · "),
+      color: has(item.color) ? item.color : "", quantity: item.quantity, unitPrice: item.unitPrice, amount: item.subtotal, includedLabel: item.included ? item.includedLabel : undefined,
+    });
+    group.total += item.subtotal;
+  });
+  // Components follow the booking's service order (kosha, photography, video, sound…), not the alphabet.
+  const groupRank = (key: unknown) => { const rank = BOOKING_SERVICE_GROUPS.findIndex((group) => group.key === key); return rank < 0 ? BOOKING_SERVICE_GROUPS.length : rank; };
+  const components: any[] = (Array.isArray(details.components) ? details.components : []).map((component: any, index: number) => ({ component, index }))
+    .sort((a: any, b: any) => groupRank(a.component.serviceGroup) - groupRank(b.component.serviceGroup) || a.index - b.index).map((entry: any) => entry.component);
+  components.forEach((component, index) => {
+    const isKosha = component.serviceGroup === "kosha";
+    const group = groupOf(isKosha && kosha ? KOSHA_GROUP : serviceGroupLabel(String(component.serviceGroup ?? "")));
+    const about = [component.category, has(component.size) ? `القياس ${component.size}` : "", has(component.code) ? `رمز ${component.code}` : "", component.specs, component.customerNote]
+      .map((value) => String(value ?? "").trim()).filter(Boolean).join(" · ");
+    group.lines.push({ key: `component-${index}`, name: text(component.name), details: about, color: has(component.color) ? String(component.color) : "", quantity: n(component.quantity) || 1, unitPrice: 0, amount: 0, includedLabel: isKosha ? "ضمن الكوشة" : "ضمن الحجز" });
+  });
+  const specs: BookingSpec[] = Array.isArray(details.designSpecs) ? details.designSpecs.filter((spec: any) => has(spec?.value)) : [];
+  if (specs.length) {
+    const host = groups.get(KOSHA_GROUP) ?? groups.get(serviceGroupLabel("kosha")) ?? [...groups.values()][0] ?? groupOf("مواصفات التصميم");
+    host.specs = specs;
+  }
+  return [...groups.values()];
+}
+
+function ColorSwatch({ value }: { value: string }) {
+  if (!has(value)) return <>—</>;
+  const hex = colorHex(value);
+  // A custom colour saved as "#C9A227" prints as its preset name when it is one, else as the code (isolated, so RTL keeps the # in front).
+  const name = /^#[0-9a-f]{3,8}$/i.test(value.trim()) ? PRESET_COLORS.find((color) => color.hex.toLowerCase() === value.trim().toLowerCase())?.name ?? null : value;
+  return <span className="wc">{hex ? <i style={{ background: hex }} /> : null}{name ?? <bdi dir="ltr">{value.trim().toUpperCase()}</bdi>}</span>;
+}
+function Amount({ value }: { value: number }) { return <bdi className="amt">{formatCurrency(value)}</bdi>; }
+
+const ITEM_COLUMNS = <colgroup><col style={{ width: "4%" }} /><col style={{ width: "21%" }} /><col style={{ width: "30%" }} /><col style={{ width: "12%" }} /><col style={{ width: "6%" }} /><col style={{ width: "12%" }} /><col style={{ width: "15%" }} /></colgroup>;
+const ITEM_HEAD = <thead><tr><th>#</th><th>البند<br />Item</th><th>التفاصيل<br />Details</th><th>اللون<br />Color</th><th>الكمية<br />Qty</th><th>سعر الوحدة<br />Unit Price</th><th>المبلغ<br />Amount</th></tr></thead>;
+
+/** Cairo's line height is much taller than the fallback's: measure only once the real fonts are in. */
+async function invoiceFontsReady() {
+  if (typeof document === "undefined" || !document.fonts) return;
+  const loads = Promise.all(["400 10px Cairo", "700 10px Cairo", "800 10px Cairo", "700 10px 'Playfair Display'"].map((font) => document.fonts.load(font).catch(() => [])));
+  await Promise.race([loads.then(() => document.fonts.ready), new Promise((resolve) => window.setTimeout(resolve, 4000))]);
+}
+
+/**
+ * Lays the hidden source out into whole A4 sheets: hero, then the booking lines row by row (a
+ * group heading or design row never ends a page alone), then payments, totals, notes and the
+ * signatures at the foot of the last page. Sheets after the first carry a slim header; roses and
+ * ribbons sit on the first and last pages. Returns the number of sheets.
+ */
+function paginateBookingInvoice(source: HTMLElement, stage: HTMLElement) {
+  const template = (name: string) => source.querySelector<HTMLElement>(`[data-template="${name}"]`);
+  const cloneFirst = (name: string) => template(name)!.firstElementChild!.cloneNode(true) as HTMLElement;
+  const cloneAll = (name: string) => [...(template(name)?.children ?? [])].map((node) => node.cloneNode(true) as HTMLElement);
+  // Geometry, not scrollHeight: the last block (or its last row) must end inside the content box.
+  const overflowing = (content: HTMLElement) => {
+    const last = content.lastElementChild as HTMLElement | null;
+    if (!last) return false;
+    const row = last.querySelector("tbody tr:last-child");
+    return Math.max(last.getBoundingClientRect().bottom, row ? row.getBoundingClientRect().bottom : 0) > content.getBoundingClientRect().bottom + 0.5;
+  };
+  stage.replaceChildren();
+  const pages: HTMLElement[] = [];
+  const newPage = () => {
+    const sheet = cloneFirst("sheet");
+    stage.append(sheet);
+    const content = sheet.querySelector<HTMLElement>(".wi-content")!;
+    if (pages.length) content.append(cloneFirst("cont-head"));
+    pages.push(sheet);
+    return content;
+  };
+  let content = newPage();
+  const hero = source.querySelector<HTMLElement>('[data-block="hero"]');
+  if (hero) content.append(hero.cloneNode(true));
+  let tbody: HTMLElement | null = null;
+  const openTable = (name: string) => { const section = cloneFirst(name); content.append(section); tbody = section.querySelector("tbody"); };
+  openTable("items-head");
+  let heading: HTMLElement | null = null;
+  for (const row of [...source.querySelectorAll<HTMLElement>('[data-template="rows"] > tr')].map((node) => node.cloneNode(true) as HTMLElement)) {
+    if (row.dataset.row === "group") heading = row;
+    tbody!.append(row);
+    if (!overflowing(content)) continue;
+    const carried = [row];
+    row.remove();
+    while (tbody!.lastElementChild && (tbody!.lastElementChild as HTMLElement).dataset.row !== "line") {
+      const heading = tbody!.lastElementChild as HTMLElement;
+      carried.unshift(heading);
+      heading.remove();
+    }
+    if (!tbody!.children.length) tbody!.closest("section")?.remove();
+    // A group that runs on to the next page repeats its heading there, marked «تابع».
+    if (carried[0].dataset.row === "line" && heading) {
+      const repeated = heading.cloneNode(true) as HTMLElement;
+      repeated.dataset.row = "group-cont";
+      repeated.querySelector(".wg-title small")?.replaceChildren("تابع");
+      carried.unshift(repeated);
+    }
+    content = newPage();
+    openTable("items-cont");
+    tbody!.append(...carried);
+  }
+  for (const name of ["payments", "totals", "notes", "tail"]) {
+    const block = source.querySelector<HTMLElement>(`[data-block="${name}"]`)?.cloneNode(true) as HTMLElement | undefined;
+    if (!block) continue;
+    content.append(block);
+    if (overflowing(content)) { block.remove(); content = newPage(); content.append(block); }
+  }
+  pages.forEach((sheet, index) => {
+    const invoice = sheet.querySelector<HTMLElement>(".wedding-invoice")!;
+    const last = index === pages.length - 1;
+    if (last) invoice.prepend(...cloneAll("decor-bottom"));
+    if (index === 0) invoice.prepend(...cloneAll("decor-top"));
+    const label = sheet.querySelector(".wch-page");
+    if (label) label.textContent = `صفحة ${index + 1} من ${pages.length}`;
+    if (!last) sheet.querySelector(".wi-page-foot")!.textContent = `يتبع في الصفحة التالية · صفحة ${index + 1} من ${pages.length}`;
+  });
+  stage.dataset.pages = String(pages.length);
+  return pages.length;
+}
+
+function BookingInvoice({ data, model, settings, websiteQr, displayNumber, pagesRef, onPaginated }: {
+  data: InvoiceData; model: ReturnType<typeof invoiceModel>; settings: PublicSettings; websiteQr: string; displayNumber?: string;
+  pagesRef: RefObject<HTMLDivElement | null>; onPaginated: (pages: number) => void;
+}) {
+  const sourceRef = useRef<HTMLDivElement>(null);
+  const barcodeRef = useRef<SVGSVGElement>(null);
+  const code = text(data.trackingCode, `INV-${data.id}`);
+  const barcodeValue = displayNumber || code;
+  const cf = model.cf;
+  const created = data.createdAt ? new Date(data.createdAt) : new Date();
+  const customerAddress = text(data.customerAddress, cf.address);
+  const province = text(cf.province, cf.governorate);
+  const salesRepresentative = text(cf.salesRepresentative, data.createdByName);
+  const companyName = (settings?.receipt_brand?.name || settings?.site_name || "مجموعة علي جان نهاد").trim();
+  const companyPhone = settings?.phone || settings?.whatsapp || "—";
+  const social = settings?.social_links || { instagram: "", facebook: "", whatsapp: "", tiktok: "" };
+  const groups = useMemo(() => bookingInvoiceGroups(data, model), [data, model]);
+  const payments: BookingPayment[] | null = Array.isArray(data.payments) ? data.payments : null;
+  const paymentsTotal = payments ? Math.round(payments.reduce((sum, payment) => sum + n(payment.amount), 0) * 100) / 100 : 0;
+  const notes = String(data.notes ?? "").split(/\n+/).map((line) => line.trim()).filter(Boolean);
+  const terms: string[] = Array.isArray(data.invoiceDetails?.terms) ? data.invoiceDetails.terms.map(String).filter(Boolean) : [];
+  const eventType = text(cf.eventType, data.serviceName, data.serviceType);
+  const eventDate = slashDate(cf.eventDate ?? data.eventDate);
+  const totals = [
+    { label: "المجموع الفرعي", english: "Subtotal", value: model.subtotal },
+    { label: "الخصم", english: "Discount", value: model.discount },
+    ...(model.delivery ? [{ label: "التوصيل", english: "Delivery", value: model.delivery }] : []),
+    ...(model.additional ? [{ label: "إضافات أخرى", english: "Additional", value: model.additional }] : []),
+    { label: "المدفوع", english: "Paid", value: model.paid },
+    { label: "المتبقي", english: "Remaining", value: model.remaining, emphasis: true },
+  ];
+  let lineNumber = 0;
+
+  useEffect(() => {
+    if (!barcodeRef.current || barcodeValue === "—") return;
+    try { JsBarcode(barcodeRef.current, barcodeValue, { format: "CODE128", height: 40, width: 1.4, margin: 0, displayValue: false, background: "transparent", lineColor: "#1c080d" }); }
+    catch { barcodeRef.current.replaceChildren(); }
+  }, [barcodeValue]);
+
+  // Re-lay the sheets whenever what they show changes, and once more if a font arrives late.
+  useEffect(() => {
+    let cancelled = false;
+    const layout = () => {
+      if (cancelled || !sourceRef.current || !pagesRef.current) return;
+      onPaginated(paginateBookingInvoice(sourceRef.current, pagesRef.current));
+    };
+    void invoiceFontsReady().then(layout);
+    const fonts = typeof document !== "undefined" ? document.fonts : undefined;
+    fonts?.addEventListener?.("loadingdone", layout);
+    return () => { cancelled = true; fonts?.removeEventListener?.("loadingdone", layout); };
+  }, [data, model, settings, websiteQr, barcodeValue]);
+
+  return <>
+    <div className="wi-pages" ref={pagesRef} />
+    <div hidden ref={sourceRef} aria-hidden="true">
+      <div data-block="hero"><InvoiceHero data={data} cf={cf} booking paid={model.paid} remaining={model.remaining} settings={settings} invoiceNumber={displayNumber || code} created={created} customerAddress={customerAddress} province={province} salesRepresentative={salesRepresentative} websiteQr={websiteQr} barcodeRef={barcodeRef} barcodeValue={barcodeValue} title="فاتورة حجز" englishTitle="BOOKING INVOICE" /></div>
+
+      <div data-template="sheet"><article className="wedding-invoice-bleed" dir="rtl">{(["tl", "tr", "bl", "br"] as const).map((corner) => <i key={corner} className={`wi-crop ${corner}`} />)}<div className="wedding-invoice"><div className="wi-sparkles" /><div className="wi-content" /><div className="wi-page-foot" /></div></article></div>
+      <div data-template="decor-top"><img src={HERO_RIBBONS} alt="" className="wi-hero-ribbons" />{(["tr", "tl"] as const).map((corner) => <img key={corner} src="/images/invoice/ajn-rose-corner-burgundy.png" alt="" className={`wi-floral ${corner} hero`} />)}</div>
+      <div data-template="decor-bottom">{(["br", "bl"] as const).map((corner) => <img key={corner} src="/images/invoice/ajn-rose-corner-burgundy.png" alt="" className={`wi-floral ${corner}`} />)}</div>
+      <div data-template="cont-head"><header className="wi-cont-head">
+        <div className="wch-brand"><div className="wi-medal wch-medal"><div className="wi-medal-ring"><div className="wi-medal-in"><img src={logoSrc(settings)} alt="AJN" onError={handleDefaultLogoError} /></div></div></div><div><b>{companyName}</b><small>AJN GROUP</small></div></div>
+        <div className="wch-title"><span>فاتورة حجز</span><bdi>{displayNumber || code}</bdi></div>
+        <div className="wch-meta"><b>{text(data.customerName)}</b><span>{eventType}{eventDate ? <> · <bdi>{eventDate}</bdi></> : null}</span><em className="wch-page" /></div>
+      </header></div>
+      <div data-template="items-head"><section className="wi-section"><div className="wi-section-heading">تفاصيل الحجز والخدمات · BOOKING DETAILS</div><table className="wi-items wi-full">{ITEM_COLUMNS}{ITEM_HEAD}<tbody /></table></section></div>
+      <div data-template="items-cont"><section className="wi-section"><div className="wi-section-heading">تابع · تفاصيل الحجز والخدمات</div><table className="wi-items wi-full">{ITEM_COLUMNS}{ITEM_HEAD}<tbody /></table></section></div>
+
+      <table><tbody data-template="rows">{groups.map((group) => <Fragment key={group.title}>
+        <tr className="wi-group" data-row="group"><td colSpan={7}><div className="wg"><span className="wg-title"><i>✦</i>{group.title}<small>{lineCount(group.lines.length)}</small></span><b className="wg-total">{group.total ? <Amount value={group.total} /> : "ضمن الحجز"}</b></div></td></tr>
+        {group.specs.length ? <tr className="wi-spec" data-row="spec"><td colSpan={7}><div className="ws"><span className="ws-label">مواصفات التصميم المعتمد</span>
+          {group.specs.some((spec) => spec.kind !== "textarea") ? <ul className="ws-chips">{group.specs.filter((spec) => spec.kind !== "textarea").map((spec) => <li key={spec.key}><em>{spec.label}</em>{spec.kind === "color" ? <ColorSwatch value={spec.value} /> : <span>{spec.value}</span>}</li>)}</ul> : null}
+          {group.specs.some((spec) => spec.kind === "textarea") ? <dl className="ws-long">{group.specs.filter((spec) => spec.kind === "textarea").map((spec) => <div key={spec.key}><dt>{spec.label}</dt><dd>{spec.value}</dd></div>)}</dl> : null}
+        </div></td></tr> : null}
+        {group.lines.map((line) => { lineNumber += 1; return <tr key={line.key} data-row="line" className={line.includedLabel ? "is-included" : undefined}>
+          <td>{lineNumber}</td><td className="service">{line.name}</td><td className="description">{line.details || "—"}</td><td><ColorSwatch value={line.color} /></td><td className="num">{line.quantity}</td>
+          {line.includedLabel ? <td colSpan={2} className="included">{line.includedLabel}</td> : <><td className="num"><Amount value={line.unitPrice} /></td><td className="num strong"><Amount value={line.amount} /></td></>}
+        </tr>; })}
+      </Fragment>)}</tbody></table>
+
+      {payments ? <section className="wi-section" data-block="payments"><div className="wi-section-heading">الدفعات المستلمة · PAYMENTS</div>
+        <table className="wi-items wi-full wi-pay"><colgroup><col style={{ width: "4%" }} /><col style={{ width: "13%" }} /><col style={{ width: "14%" }} /><col style={{ width: "13%" }} /><col style={{ width: "24%" }} /><col style={{ width: "16%" }} /><col style={{ width: "16%" }} /></colgroup>
+          <thead><tr><th>#</th><th>التاريخ<br />Date</th><th>رقم الوصل<br />Receipt</th><th>طريقة الدفع<br />Method</th><th>البيان<br />Note</th><th>استلمها<br />Received by</th><th>المبلغ<br />Amount</th></tr></thead>
+          <tbody>{payments.length
+            ? payments.map((payment, index) => <tr key={payment.id ?? index}><td>{index + 1}</td><td><bdi>{slashDate(payment.date) || "—"}</bdi></td><td><bdi>{text(payment.number)}</bdi></td><td>{methodLabel(payment.paymentMethod)}</td><td className="description">{text(payment.description)}</td><td>{text(payment.receivedBy)}</td><td className="num strong"><Amount value={n(payment.amount)} /></td></tr>)
+            : <tr><td colSpan={7} className="included">لا توجد دفعات معتمدة مسجلة لهذا الحجز</td></tr>}</tbody>
+          {payments.length ? <tfoot>
+            <tr><td colSpan={6}>مجموع الدفعات المعتمدة</td><td className="num"><Amount value={paymentsTotal} /></td></tr>
+            {Math.abs(paymentsTotal - model.paid) >= 0.5 ? <tr className="wi-pay-note"><td colSpan={6}>المدفوع المعتمد في حساب الحجز</td><td className="num"><Amount value={model.paid} /></td></tr> : null}
+          </tfoot> : null}
+        </table></section> : null}
+
+      <section className="wi-totals-card" data-block="totals"><div className="wi-section-heading">ملخص الحساب · TOTALS</div>
+        <div className="wi-totals-layout"><div className="wi-summary-grid wi-dyn" style={{ gridTemplateColumns: `repeat(${totals.length}, minmax(0, 1fr))` }}>{totals.map((cell) => <SummaryCell key={cell.english} label={cell.label} english={cell.english} value={cell.value} emphasis={cell.emphasis} />)}</div>
+          <div className="wi-grand"><span>الإجمالي الكلي · GRAND TOTAL</span><b>{formatCurrency(model.total)}</b></div></div>
+      </section>
+
+      {notes.length || terms.length ? <section className={`wi-notes${notes.length && terms.length ? "" : " single"}`} data-block="notes">
+        {notes.length ? <div className="wi-note-card"><h3>ملاحظات الحجز<small>NOTES</small></h3><ul>{notes.map((note, index) => <li key={index}>{note}</li>)}</ul></div> : null}
+        {terms.length ? <div className="wi-note-card"><h3>الشروط والأحكام<small>TERMS</small></h3><ol>{terms.map((term, index) => <li key={index}>{term}</li>)}</ol></div> : null}
+      </section> : null}
+
+      <div className="wi-tail" data-block="tail">
+        <section className="wi-signatures"><Signature label="توقيع العميل" value={cf.customerSignatureName} /><Signature label="مندوب المبيعات" value={salesRepresentative} /><Signature label="المحاسب" value={cf.accountantName} /><Signature label="اعتماد الفاتورة" value={cf.invoiceApproverName} /><Signature label="المدير الرئيسي" value={cf.managerName ?? data.managerName} /><div className="wi-signature"><div className="wi-stamp">AJN<br />OFFICIAL</div><span>الختم الرسمي</span></div></section>
+        <footer className="wi-footer"><div className="wi-footer-main"><span>{settings?.website || "www.ajn-group.com"}</span><span>Instagram {shortSocial(social.instagram)}</span><span>Facebook {shortSocial(social.facebook)}</span><span>WhatsApp {settings?.whatsapp || companyPhone}</span><span>{companyPhone}</span></div><div className="wi-footer-address">{text(settings?.address, settings?.city)}</div></footer>
+      </div>
+    </div>
+  </>;
+}
+
 const svgImage = (svg: string) => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg.replace(/\s*\n\s*/g, ""))}`;
 const HERO_RIBBONS = svgImage(`<svg xmlns="http://www.w3.org/2000/svg" width="2100" height="400" viewBox="0 0 2100 400" preserveAspectRatio="none">
   <defs>
@@ -291,9 +559,10 @@ function invoiceStatus(data: InvoiceData, paid: number, remaining: number): { la
 }
 
 /** The invoice's upper section: brand in the centre, customer (right) and invoice (left) panels. */
-function InvoiceHero({ data, cf, booking, paid, remaining, settings, invoiceNumber, created, customerAddress, province, salesRepresentative, websiteQr, barcodeRef, barcodeValue }: {
+function InvoiceHero({ data, cf, booking, paid, remaining, settings, invoiceNumber, created, customerAddress, province, salesRepresentative, websiteQr, barcodeRef, barcodeValue, title = "فاتورة", englishTitle = "INVOICE" }: {
   data: InvoiceData; cf: Record<string, any>; booking: boolean; paid: number; remaining: number; settings: PublicSettings; invoiceNumber: string; created: Date;
   customerAddress: string; province: string; salesRepresentative: string; websiteQr: string; barcodeRef: RefObject<SVGSVGElement | null>; barcodeValue: string;
+  title?: string; englishTitle?: string;
 }) {
   const brand = settings?.receipt_brand;
   const companyName = (brand?.name || settings?.site_name || "مجموعة علي جان نهاد").trim();
@@ -355,8 +624,8 @@ function InvoiceHero({ data, cf, booking, paid, remaining, settings, invoiceNumb
       <div className="wi-hero-group">AJN GROUP</div>
       <img className="wi-hero-rule" src={HERO_RULE} alt="" />
       {tagline ? <div className="wi-hero-tagline"><span>{tagline}</span></div> : null}
-      <div className="wi-hero-banner"><img src={HERO_BANNER} alt="" /><b>فاتورة</b></div>
-      <div className="wi-hero-invoice">INVOICE</div>
+      <div className="wi-hero-banner"><img src={HERO_BANNER} alt="" /><b>{title}</b></div>
+      <div className="wi-hero-invoice">{englishTitle}</div>
       <img className="wi-hero-flourish" src={HERO_FLOURISH} alt="" />
     </div>
     <section className="wi-hp details" aria-label="معلومات الفاتورة">

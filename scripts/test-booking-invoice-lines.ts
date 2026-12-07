@@ -107,4 +107,32 @@ assert.match(page, /className="wi-group"/);
 assert.match(page, /item\.includedLabel/);
 assert.match(page, /data\.invoiceSummary/);
 
-console.log("PASS booking invoice lines: services, flowers, gifts, photography, store products, sound and assets listed once, grouped, and Σ lines − discount = the booking total");
+// 7) The comprehensive booking invoice: customer-visible components, approved design, terms and
+//    the approved payments, read-only; the money summary stays the booking's reconciled totals.
+assert.match(api, /bookingInvoiceDetails\("kosha", booking\.id\)/);
+assert.match(api, /bookingInvoicePayments\(db as any, "kosha_booking", booking\.id, Number\(formatted\.totalAmount \?\? 0\)\)/);
+assert.match(api, /bookingInvoiceDetails\("service", booking\.id\)/);
+assert.match(api, /bookingInvoicePayments\(db as any, "service_order", booking\.id, price\)/);
+const details = readFileSync("src/server/booking-details.ts", "utf8");
+assert.match(details, /export async function bookingInvoiceDetails\(/);
+assert.match(details, /customerComponents\(all as ComponentSnapshot\[\]\)\.map/, "the invoice never carries costs, internal notes or hidden pieces");
+assert.match(details, /field\.key !== "installationInstructions"/, "internal installation instructions stay off the customer invoice");
+const payments = readFileSync("src/server/booking-invoice-payments.ts", "utf8");
+assert.match(payments, /eq\(table\.approvalStatus, "executed"\)/, "only approved cash prints");
+assert.match(payments, /notInArray\(table\.sourceType, \["booking_penalty", "group_photo"\]\)/, "penalties and group photos are separate money");
+assert.match(payments, /shares\.shareOf\(row\)/, "a shared voucher or invoice prints only this booking's share");
+assert.match(page, /function paginateBookingInvoice\(/);
+assert.match(page, /await Promise\.race\(\[loads\.then\(\(\) => document\.fonts\.ready\)/, "sheets are measured once the real fonts are in");
+assert.match(page, /isBooking \? sheetRef\.current :/, "PDF export takes every booking sheet");
+
+const { bookingInvoicePayments } = await import("../src/server/booking-invoice-payments");
+const fixture = [
+  { id: 1, sourceType: "kosha_booking", sourceId: "7", direction: "revenue", amount: "600000.00", transactionDate: "2026-11-02", transactionNo: "T-1", referenceNo: "RV-1", paymentMethod: "cash", description: "عربون", executedByName: "علي", requestedByName: "علي" },
+  { id: 2, sourceType: "kosha_booking", sourceId: "7", direction: "expense", amount: "100000.00", transactionDate: "2026-11-03", transactionNo: "T-2", referenceNo: null, paymentMethod: "cash", description: "استرجاع", executedByName: "", responsibleUserName: "نهاد", requestedByName: "نهاد" },
+  { id: 3, sourceType: "receipt_voucher", sourceId: "99", direction: "revenue", amount: "250000.00", transactionDate: "2026-11-04", transactionNo: "T-3", referenceNo: "RV-3", paymentMethod: "cash", description: "وصل لمستند آخر", executedByName: "علي", requestedByName: "علي" },
+];
+const stub = { execute: async () => ({ rows: [] }), query: { financialTransactionsTable: { findMany: async () => fixture } } };
+const printed = await bookingInvoicePayments(stub, "kosha_booking", 7, 1_000_000);
+assert.deepEqual(printed.map((row) => [row.number, row.amount, row.receivedBy]), [["RV-1", 600_000, "علي"], ["T-2", -100_000, "نهاد"]], "a refund prints negative; a voucher for another document is not this booking's payment");
+
+console.log("PASS booking invoice lines: services, flowers, gifts, photography, store products, sound and assets listed once, grouped, and Σ lines − discount = the booking total; the comprehensive invoice adds components, design, terms and approved payments read-only");

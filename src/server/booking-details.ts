@@ -345,6 +345,39 @@ const DEFAULT_TERMS = [
 ];
 export const AGREEMENT_DEFAULT_TERMS = DEFAULT_TERMS;
 
+/**
+ * What the customer's comprehensive booking invoice prints, read-only: the components shown to
+ * the customer (no costs, no internal notes, prices only where allowed), the approved design
+ * without the internal installation instructions, and the terms of the latest approved customer
+ * agreement (the default terms otherwise). Money never comes from here.
+ */
+export async function bookingInvoiceDetails(source: "kosha" | "service", id: number) {
+  const reference = { source, id } as BookingDetailsReference;
+  const all = (await componentRows(db, reference)).map((row) => serializeComponent(row, false));
+  const components = customerComponents(all as ComponentSnapshot[]).map((component) => ({
+    serviceGroup: component.serviceGroup,
+    name: component.name,
+    code: component.code ?? null,
+    category: component.category ?? null,
+    color: component.color ?? null,
+    size: component.size ?? null,
+    quantity: Number(component.quantity) || 0,
+    unitPrice: component.unitPrice || null,
+    specs: component.specs ?? null,
+    customerNote: component.customerNote ?? null,
+  }));
+  const design = await readDesign(reference);
+  const designSpecs = DESIGN_SPEC_FIELDS.filter((field) => field.key !== "installationInstructions" && String(design.specs[field.key] ?? "").trim())
+    .map((field) => ({ key: field.key, label: field.label, kind: field.kind, value: String(design.specs[field.key]).trim() }));
+  const agreement = first(await db.execute(sql`
+    SELECT snapshot->'terms' AS terms FROM booking_agreements
+    WHERE booking_source = ${source} AND booking_id = ${id} AND doc_type = 'customer' AND status = 'approved'
+    ORDER BY version_no DESC LIMIT 1
+  `));
+  const approvedTerms = Array.isArray(agreement?.terms) ? agreement.terms.map((term: unknown) => String(term ?? "").trim()).filter(Boolean) : [];
+  return { components, designSpecs, terms: approvedTerms.length ? approvedTerms : [...DEFAULT_TERMS] };
+}
+
 /** A stable fingerprint of what the customer agrees to (no costs, no internal notes). */
 function customerFingerprint(snapshot: Row) {
   const view = {
