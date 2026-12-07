@@ -53,6 +53,20 @@ export function round2(value: number): number {
   return Math.round((Number.isFinite(value) ? value : 0) * 100) / 100;
 }
 
+/** Replace only the workspace product charge inside the current, net booking total. */
+export function bookingTotalWithProductCharge(total: number, previous: number, next: number) {
+  const cents = Math.round(total * 100) - Math.round(previous * 100) + Math.round(next * 100);
+  return Math.max(0, cents) / 100;
+}
+
+export function workspaceProductLineAmount(line: { quantity: number; unitPrice: number; discount: number }) {
+  const mills = Math.round(line.quantity * 1000);
+  const price = BigInt(Math.round(line.unitPrice * 100));
+  const discount = BigInt(Math.round(line.discount * 100));
+  const total = (price * BigInt(mills) + 500n) / 1000n - discount;
+  return total > 0n ? Number(total) / 100 : 0;
+}
+
 /**
  * Pure aggregation core (unit-tested). Derives the authoritative final total
  * without ever trusting an ambiguous persisted total: the base comes from the
@@ -125,7 +139,7 @@ export async function bookingProductCharges(
     const quantity = num(row.quantity);
     const unitPrice = num(line.unitPrice ?? row.price);
     const discount = num(line.discount);
-    total += Math.max(0, unitPrice * quantity - discount);
+    total += workspaceProductLineAmount({ quantity, unitPrice, discount });
   }
   return round2(total);
 }
@@ -150,6 +164,11 @@ export async function getBookingFinancialSummary(
     const ops = (details.bookingOperations ?? {}) as Record<string, any>;
     const products = await bookingProductCharges("service_order", id, (ops.productMeta ?? {}) as Record<string, any>, executor);
     const paid = await bookingApprovedPaid("service_order", id, executor);
+    if (ops.workspaceProductChargeIncluded === true) {
+      const total = Math.max(0, num(row.total_amount));
+      const derived = deriveBookingFinal({ baseBookingAmount: total, persistedTotal: total, products: 0, paid });
+      return { source, id, ...derived, base: round2(Math.max(0, total - products)), products };
+    }
     const derived = deriveBookingFinal({
       baseBookingAmount: ops.baseBookingAmount != null ? num(ops.baseBookingAmount) : null,
       persistedTotal: num(row.total_amount),
@@ -169,12 +188,20 @@ export async function getBookingFinancialSummary(
   if (!row) return null;
   const details = (row.booking_details ?? {}) as Record<string, any>;
   const pricing = (details.pricing ?? {}) as Record<string, any>;
+  const ops = (details.bookingOperations ?? {}) as Record<string, any>;
+  const storedTotal = Math.max(0, num(row.total_amount));
+  const paid = await bookingApprovedPaid("kosha_booking", id, executor);
   const productsTotal = round2(num(row.products_total));
+  if (ops.workspaceProductChargeIncluded === true) {
+    const workspaceProducts = await bookingProductCharges("kosha_booking", id, (ops.productMeta ?? {}) as Record<string, any>, executor);
+    const products = round2(productsTotal + workspaceProducts);
+    const derived = deriveBookingFinal({ baseBookingAmount: storedTotal, persistedTotal: storedTotal, products: 0, paid });
+    return { source, id, ...derived, base: round2(Math.max(0, storedTotal - products)), products };
+  }
   const base =
     pricing.totalAmount != null
       ? num(pricing.totalAmount)
       : Math.max(0, num(row.total_amount) - productsTotal);
-  const paid = await bookingApprovedPaid("kosha_booking", id, executor);
   const derived = deriveBookingFinal({ baseBookingAmount: base, persistedTotal: num(row.total_amount), products: productsTotal, paid });
   return { source, id, ...derived };
 }

@@ -70,7 +70,7 @@ import { ResearchFinanceError } from "./research-payment-rules";
 import { readBookingResourceWindow,bookingResourceOccupancy,bookingResourceSpan,BookingResourceWindowError,parseBookingResourceWindow,resourceWindowCalendar } from "@/lib/booking-resource-window";
 import { getLoadingView, runLoadingRequest } from "./booking-loading";
 import { BookingProfitabilityError, getBookingProfitability } from "./booking-profitability";
-import { getBookingFinancialSummary } from "./booking-finance";
+import { bookingApprovedPaid, bookingTotalWithProductCharge, getBookingFinancialSummary, workspaceProductLineAmount } from "./booking-finance";
 import { BookingBulkError, runBookingBulkOperation } from "./booking-bulk-operations";
 import { applyPreparationMetadataPatch } from "./booking-preparation-patch";
 import { PreparationAssignmentError } from "./booking-preparation-assignment";
@@ -11837,17 +11837,18 @@ function parseStoreItemMetadata(value: unknown): Record<string, unknown> {
  */
 async function departmentCategoryIds(
   department: Department,
+  connection: Pick<typeof db, "query"> = db,
 ): Promise<Set<number>> {
-  const categories = await db.query.categoriesTable.findMany({ limit: 1000 });
+  const categories = await connection.query.categoriesTable.findMany({ limit: 1000 });
   return resolveDepartmentCategoryIds(categories as any[], department);
 }
 
-async function getSoundStoreProducts(products: any[]) {
+async function getSoundStoreProducts(products: any[], connection: Pick<typeof db, "query"> = db) {
   // The category is the source of truth. A product title never promotes an order on its
   // own — an "RCF 745" filed under Koshas stays a kosha item.
   const [soundIds, assetCategories] = await Promise.all([
-    departmentCategoryIds("sound"),
-    db.query.assetCategoriesTable.findMany(),
+    departmentCategoryIds("sound", connection),
+    connection.query.assetCategoriesTable.findMany(),
   ]);
   const assetCategoryMap = new Map(
     assetCategories.map((category) => [category.id, category.name]),
@@ -33100,7 +33101,7 @@ async function loadBookingOperationsReference(
     });
     if (!row) return null;
     const details = (row.customFields ?? {}) as Record<string, any>;
-    const customer = row.phone ? await findCustomerByPhone(row.phone) : null;
+    const customer = !row.customerId && row.phone ? await findCustomerByPhone(row.phone) : null;
     return {
       source,
       entityType: "service_order",
@@ -33109,7 +33110,7 @@ async function loadBookingOperationsReference(
       details,
       operations: bookingOperationsState(details),
       customerName: row.customerName,
-      customerId: customer?.id ?? null,
+      customerId: row.customerId ?? customer?.id ?? null,
       eventDate: row.eventDate ?? null,
     };
   }
@@ -33272,7 +33273,7 @@ async function bookingOperationProducts(reference: BookingOperationsReference) {
     const quantity = Number(row.quantity ?? 0);
     const unitPrice = Number(line.unitPrice ?? row.product_price ?? 0);
     const discount = Number(line.discount ?? 0);
-    const total = Math.max(0, unitPrice * quantity - discount);
+    const total = workspaceProductLineAmount({ unitPrice, quantity, discount });
     const stock = summaries.get(productId);
     const variant = variantId
       ? stock?.variants?.find((item: any) => item.id === variantId)
@@ -33311,6 +33312,115 @@ async function bookingOperationProducts(reference: BookingOperationsReference) {
       })),
       barcode: row.barcode ?? null,
     };
+  });
+}
+
+type WorkspaceProductChange =
+  | { action: "reserve"; items: z.infer<typeof BookingProductLinesSchema>["items"] }
+  | { action: "release" | "consume" };
+
+async function changeWorkspaceBookingProducts(reference: BookingOperationsReference, auth: AdminUser, change: WorkspaceProductChange) {
+  await ensureVariantTables();
+  if (change.action !== "reserve") await ensureStockTrackingTables();
+  const { source, entityType, id } = reference;
+  return db.transaction(async (tx) => {
+    const [row] = source === "kosha"
+      ? await tx.select().from(koshaBookingsTable).where(and(eq(koshaBookingsTable.id, id), sql`${koshaBookingsTable.archivedAt} is null`)).for("update")
+      : await tx.select().from(serviceOrdersTable).where(and(eq(serviceOrdersTable.id, id), sql`${serviceOrdersTable.archivedAt} is null`)).for("update");
+    if (!row) throw new CheckoutError("الحجز غير موجود أو مؤرشف", 404);
+    if (["cancelled", "canceled"].includes(row.status))
+      throw new CheckoutError("لا يمكن تعديل منتجات حجز ملغي", 409);
+    const details = (("bookingDetails" in row ? row.bookingDetails : row.customFields) ?? {}) as Record<string, any>;
+    const operations = bookingOperationsState(details);
+    const live = { ...reference, row, details, operations, customerName: row.customerName };
+    const state = await tx.execute<{ count: number; consumed: number }>(sql`
+      SELECT count(*)::int AS count, count(*) FILTER (WHERE status = 'consumed')::int AS consumed
+      FROM stock_reservations WHERE source_type = ${entityType} AND source_id = ${id}
+        AND status IN ('reserved','consumed')
+    `);
+    const stock = state.rows[0];
+    if (!stock) throw new Error("Missing booking reservation counts");
+    if (change.action === "reserve" && stock.consumed > 0)
+      throw new CheckoutError("مواد هذا الحجز مصروفة. حرّر الحجز قبل استبدال المنتجات المشمولة بالمبلغ", 409);
+    if (change.action === "reserve" && stock.count > 0 && operations.productCharges == null)
+      throw new CheckoutError("توجد حجوزات منتجات قديمة بلا مبلغ محفوظ. راجع بند المنتجات الحالي قبل تغيير الإجمالي", 409);
+
+    const priorCharge = money(operations.productCharges ?? 0);
+    const productCharges = change.action === "reserve"
+      ? money(change.items.reduce((sum, item) => sum + workspaceProductLineAmount(item), 0))
+      : change.action === "release" ? 0 : priorCharge;
+    const total = money(row.totalAmount);
+    const nextTotal = bookingTotalWithProductCharge(total, priorCharge, productCharges);
+    const paid = money("paidAmount" in row ? row.paidAmount : row.depositAmount);
+    if (change.action === "release" && stock.count === 0 && priorCharge === 0 && operations.productsStage === "released")
+      return { stage: "released", total, productCharges };
+    if (change.action === "consume" && stock.count === stock.consumed)
+      return { stage: (operations.productsStage as string | undefined) ?? "draft", total, productCharges };
+    const repriced = nextTotal !== total;
+    if (productCharges !== priorCharge && priorCharge > total)
+      throw new CheckoutError("قيمة خصم هذا الحجز تحتاج مراجعة قبل تغيير مبلغ المنتجات", 409);
+    if (repriced) {
+      const billing = String(details.sourceType ?? details.bookingSource ?? "");
+      if (["sales_invoice", "store", "order", "rental", "rental_order"].includes(billing) ||
+          details.salesInvoiceId || details.storeOrderId || details.rentalOrderId)
+        throw new CheckoutError("مبلغ هذا الحجز تابع للمستند الأصلي. عدّل المنتجات في الفاتورة أو الطلب المرتبط", 409);
+      const approved = await bookingApprovedPaid(entityType, id, tx);
+      if (paid !== Math.min(total, approved))
+        throw new CheckoutError("المدفوع المسجّل يحتاج مطابقة مع حركات القبض قبل تعديل قيمة المنتجات", 409);
+      if (paid > nextTotal)
+        throw new CheckoutError("المدفوع المعتمد أكبر من الإجمالي بعد تعديل المنتجات. راجع الدفعة أولاً", 409);
+    }
+
+    let nextOperations = { ...operations };
+    let stage: string;
+    if (change.action === "reserve") {
+      const items = change.items;
+      const keys = items.map(item => `${item.productId}:${item.variantId ?? 0}`);
+      if (new Set(keys).size !== keys.length)
+        throw new CheckoutError("اجمع الكميات المتكررة للمنتج والمتغير في سطر واحد", 422);
+      if (items.length) {
+        const selected = await tx.query.productsTable.findMany({ where: inArray(productsTable.id, [...new Set(items.map(item => item.productId))]) });
+        if ((await getSoundStoreProducts(selected as any[], tx)).length > 0)
+          await stampBookingSoundDepartment(live, tx);
+      }
+      await reserveStockForSource(entityType, id, `${live.customerName} · #${id}`, items, actor(auth), {
+        verify: async (locked) => {
+          await assertBookingLinesFitWarehouses(items, entityType, id, locked);
+          const available = await checkAvailability(items, { ignoreSourceType: entityType, ignoreSourceId: id }, locked);
+          if (!available.ok) throw new StockShortageError(available.shortages);
+        },
+      }, tx);
+      const productMeta = Object.fromEntries(items.map((item, index) => [keys[index], {
+        unitPrice: money(item.unitPrice), discount: money(item.discount), warehouseId: item.warehouseId ?? null, note: item.note ?? null,
+      }]));
+      stage = items.length ? "reserved" : "released";
+      nextOperations = { ...operations, productMeta, productsStage: stage, warehouseStage: operations.warehouseStage ?? stage };
+    } else {
+      stage = change.action === "consume" ? "consumed" : "released";
+      if (change.action === "consume") await consumeReservations(entityType, id, actor(auth), tx);
+      else await releaseReservations(entityType, id, actor(auth), tx);
+      nextOperations.productsStage = stage;
+    }
+    if (change.action !== "consume") {
+      nextOperations = {
+        ...nextOperations, productCharges, workspaceProductChargeIncluded: true,
+        baseBookingAmount: Math.max(0, money(nextTotal - productCharges)),
+      };
+    }
+    await saveBookingOperations(live, nextOperations, tx);
+    if (repriced) {
+      if (source === "kosha") await tx.update(koshaBookingsTable).set({ totalAmount: String(nextTotal) }).where(eq(koshaBookingsTable.id, id));
+      else await tx.update(serviceOrdersTable).set({ totalAmount: String(nextTotal) }).where(eq(serviceOrdersTable.id, id));
+      await reconcilePaymentState(tx, { sourceType: entityType, sourceId: id });
+    }
+    const by = erpActorFromAdmin(auth);
+    await tx.insert(entityTimelineTable).values({
+      entityType, entityId: id, type: `booking_products_${stage}`,
+      title: stage === "reserved" ? "تم حجز منتجات الحجز" : stage === "consumed" ? "تم صرف منتجات الحجز" : "تم تحرير حجز المنتجات",
+      actorId: by.id ?? null, actorName: by.name ?? "النظام",
+      metadata: { before: total, total: nextTotal, productCharges, ...(change.action === "reserve" ? { count: change.items.length } : {}) },
+    });
+    return { stage, total: nextTotal, productCharges };
   });
 }
 
@@ -34996,210 +35106,36 @@ async function handleBookingOperations(
           .reduce((sum: number, item: any) => sum + item.total, 0),
       });
     }
-    if (method === "PUT") {
+    if (method === "PUT" || method === "POST") {
       if (!can("booking_products_manage"))
         return error("ليس لديك صلاحية إدارة منتجات الحجز", 403);
-      const parsed = BookingProductLinesSchema.safeParse(await body(req));
-      if (!parsed.success)
-        return validationError("booking-operations.products", parsed);
-      await assertBookingLinesFitWarehouses(parsed.data.items, reference.entityType, reference.id);
-      const availability = await checkAvailability(parsed.data.items, {
-        ignoreSourceType: reference.entityType,
-        ignoreSourceId: reference.id,
-      });
-      if (!availability.ok)
-        return json(
-          {
-            error: "المخزون المتاح غير كافٍ",
-            shortages: availability.shortages,
-          },
-          409,
-        );
-      const selectedProducts = await db.query.productsTable.findMany({
-        where: inArray(productsTable.id, [
-          ...new Set(parsed.data.items.map((item) => item.productId)),
-        ]),
-      });
-      if ((await getSoundStoreProducts(selectedProducts as any[])).length > 0) {
-        await stampBookingSoundDepartment(reference);
+      const raw = await body(req);
+      let change: WorkspaceProductChange;
+      if (method === "PUT") {
+        const parsed = BookingProductLinesSchema.safeParse(raw);
+        if (!parsed.success) return validationError("booking-operations.products", parsed);
+        change = { action: "reserve", items: parsed.data.items };
+      } else if (raw?.action === "consume" || raw?.action === "release") {
+        change = { action: raw.action };
+      } else {
+        return error("إجراء المنتجات غير مدعوم", 405);
       }
       try {
-        await reserveStockForSource(
-          reference.entityType,
-          reference.id,
-          `${reference.customerName} · #${reference.id}`,
-          parsed.data.items,
-          actor(auth),
-          {
-            // The same checks again with the stock locked, so a booking saved at
-            // the same moment cannot take what this one was just shown as free.
-            verify: async (tx) => {
-              await assertBookingLinesFitWarehouses(parsed.data.items, reference.entityType, reference.id, tx);
-              const locked = await checkAvailability(
-                parsed.data.items,
-                { ignoreSourceType: reference.entityType, ignoreSourceId: reference.id },
-                tx,
-              );
-              if (!locked.ok) throw new StockShortageError(locked.shortages);
-            },
-          },
-        );
-      } catch (err) {
-        if (err instanceof StockShortageError)
-          return json({ error: "المخزون المتاح غير كافٍ", shortages: err.shortages }, 409);
-        throw err;
+        const result = await changeWorkspaceBookingProducts(reference, auth, change);
+        void logAdminActivity(req, "booking_products_" + result.stage, reference.entityType, reference.id, {
+          total: result.total, productCharges: result.productCharges,
+        });
+        return json({ ok: true, ...result });
+      } catch (cause) {
+        if (cause instanceof StockShortageError) {
+          const payload = createApiErrorPayload({
+            message: "المخزون المتاح غير كافٍ", status: 409, code: "CONFLICT",
+            requestId: makeRequestId(req.headers.get("x-request-id")), retryable: false,
+          });
+          return json({ ...payload, shortages: cause.shortages }, 409, { "x-request-id": payload.requestId });
+        }
+        throw cause;
       }
-      const productMeta: Record<string, any> = {};
-      let productCharges = 0;
-      for (const item of parsed.data.items)
-        productMeta[`${item.productId}:${item.variantId ?? 0}`] = {
-          unitPrice: item.unitPrice,
-          discount: item.discount,
-          warehouseId: item.warehouseId ?? null,
-          note: item.note ?? null,
-        };
-      for (const item of parsed.data.items)
-        productCharges += Math.max(
-          0,
-          item.unitPrice * item.quantity - item.discount,
-        );
-      const previousProductCharges = Number(
-        reference.operations.productCharges ?? 0,
-      );
-      const baseBookingAmount = Number(
-        reference.operations.baseBookingAmount ??
-          Math.max(
-            0,
-            Number(reference.row.totalAmount ?? 0) - previousProductCharges,
-          ),
-      );
-      const nextTotal = baseBookingAmount + productCharges;
-      const paid = Number(
-        reference.row.paidAmount ?? reference.row.depositAmount ?? 0,
-      );
-      const nextRemaining = Math.max(0, nextTotal - paid);
-      const operations = {
-        ...reference.operations,
-        productMeta,
-        productCharges,
-        baseBookingAmount,
-        productsStage: "reserved",
-        warehouseStage: reference.operations.warehouseStage ?? "reserved",
-      };
-      await saveBookingOperations(reference, operations);
-      if (reference.source === "kosha") {
-        await db
-          .update(koshaBookingsTable)
-          .set({
-            totalAmount: String(nextTotal),
-            remainingAmount: String(nextRemaining),
-            paymentStatus:
-              nextRemaining <= 0 ? "paid" : paid > 0 ? "partial" : "unpaid",
-            updatedAt: new Date(),
-          })
-          .where(eq(koshaBookingsTable.id, reference.id));
-      } else {
-        await db
-          .update(serviceOrdersTable)
-          .set({
-            totalAmount: String(nextTotal),
-            remainingAmount: String(nextRemaining),
-            paymentStatus:
-              nextRemaining <= 0 ? "paid" : paid > 0 ? "partial" : "unpaid",
-          })
-          .where(eq(serviceOrdersTable.id, reference.id));
-      }
-      await addEntityTimeline({
-        entityType: reference.entityType,
-        entityId: reference.id,
-        type: "booking_products_reserved",
-        title: "تم حجز منتجات الحجز",
-        body: `${parsed.data.items.length} مادة من المتجر`,
-        actor: erpActorFromAdmin(auth),
-        metadata: { count: parsed.data.items.length },
-      });
-      void logAdminActivity(
-        req,
-        "booking_products_reserved",
-        reference.entityType,
-        reference.id,
-        { count: parsed.data.items.length },
-      );
-      return json({ ok: true });
-    }
-    if (method === "POST") {
-      if (!can("booking_products_manage"))
-        return error("ليس لديك صلاحية إدارة منتجات الحجز", 403);
-      const actionName = String((await body(req))?.action ?? "");
-      if (actionName === "consume")
-        await consumeReservations(
-          reference.entityType,
-          reference.id,
-          actor(auth),
-        );
-      else if (actionName === "release")
-        await releaseReservations(
-          reference.entityType,
-          reference.id,
-          actor(auth),
-        );
-      else return error("إجراء المنتجات غير مدعوم", 405);
-      const productsStage = actionName === "consume" ? "consumed" : "released";
-      const nextOperations = {
-        ...reference.operations,
-        productsStage,
-        ...(actionName === "release" ? { productCharges: 0 } : {}),
-      };
-      await saveBookingOperations(reference, nextOperations);
-      if (actionName === "release") {
-        const nextTotal = Number(
-          reference.operations.baseBookingAmount ??
-            reference.row.totalAmount ??
-            0,
-        );
-        const paid = Number(
-          reference.row.paidAmount ?? reference.row.depositAmount ?? 0,
-        );
-        const nextRemaining = Math.max(0, nextTotal - paid);
-        if (reference.source === "kosha")
-          await db
-            .update(koshaBookingsTable)
-            .set({
-              totalAmount: String(nextTotal),
-              remainingAmount: String(nextRemaining),
-              paymentStatus:
-                nextRemaining <= 0 ? "paid" : paid > 0 ? "partial" : "unpaid",
-              updatedAt: new Date(),
-            })
-            .where(eq(koshaBookingsTable.id, reference.id));
-        else
-          await db
-            .update(serviceOrdersTable)
-            .set({
-              totalAmount: String(nextTotal),
-              remainingAmount: String(nextRemaining),
-              paymentStatus:
-                nextRemaining <= 0 ? "paid" : paid > 0 ? "partial" : "unpaid",
-            })
-            .where(eq(serviceOrdersTable.id, reference.id));
-      }
-      await addEntityTimeline({
-        entityType: reference.entityType,
-        entityId: reference.id,
-        type: `booking_products_${productsStage}`,
-        title:
-          actionName === "consume"
-            ? "تم صرف منتجات الحجز"
-            : "تم تحرير حجز المنتجات",
-        actor: erpActorFromAdmin(auth),
-      });
-      void logAdminActivity(
-        req,
-        `booking_products_${productsStage}`,
-        reference.entityType,
-        reference.id,
-      );
-      return json({ ok: true, stage: productsStage });
     }
   }
 

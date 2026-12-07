@@ -1,0 +1,132 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+import ts from "typescript";
+import { bookingTotalWithProductCharge, workspaceProductLineAmount } from "../src/server/booking-finance";
+
+const text = readFileSync("src/server/api.ts", "utf8");
+const source = ts.createSourceFile("api.ts", text, ts.ScriptTarget.ES2022, true);
+const handler = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "changeWorkspaceBookingProducts");
+assert.ok(handler);
+const implementation = ts.transpileModule(handler.getText(source), {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+}).outputText;
+
+assert.equal(workspaceProductLineAmount({quantity: 1.625, unitPrice: 10.99, discount: 0.85}), 17.01);
+assert.equal(bookingTotalWithProductCharge(185000, 40000, 70000), 215000);
+assert.equal(bookingTotalWithProductCharge(215000, 70000, 0), 145000);
+
+for (const sourceType of ["kosha", "service"]) {
+  const entityType = sourceType === "kosha" ? "kosha_booking" : "service_order";
+  const booking = (details = {}) => ({
+    status: "confirmed", customerName: "fixture", totalAmount: "160000",
+    ...(sourceType === "kosha" ? {bookingDetails: details, paidAmount: "50000"} : {customFields: details, depositAmount: "50000"}),
+  });
+  let row = booking();
+  let holds: unknown[] = [];
+  let remaining = 110000;
+  let logCount = 0;
+  let failPosting = false;
+  let approved = 50000;
+  let applying = false;
+  let parentLocked = false;
+  const sql = (strings: TemplateStringsArray) => strings.join("?");
+  const tx = {
+    select: () => ({from: () => ({where: () => ({for: (mode: string) => {
+      assert.equal(applying, true);
+      assert.equal(mode, "update");
+      parentLocked = true;
+      return [structuredClone(row)];
+    }})})}),
+    execute() {
+      assert.equal(parentLocked, true);
+      return {rows: [{count: holds.length, consumed: 0}]};
+    },
+    query: {productsTable: {findMany: () => []}},
+    update: () => ({set: (values: {totalAmount: string}) => ({where: () => {
+      assert.equal(parentLocked, true);
+      row.totalAmount = values.totalAmount;
+    }})}),
+    insert: () => ({values: () => { logCount++; }}),
+  };
+  const sandbox = {
+    db: {transaction: async (run: (value: typeof tx) => Promise<unknown>) => {
+      const initial = structuredClone({row, holds, remaining, logCount});
+      applying = true;
+      try { return await run(tx); }
+      catch (error) {
+        ({row, holds, remaining, logCount} = initial);
+        throw error;
+      } finally { applying = false; parentLocked = false; }
+    }},
+    eq() {}, and() {}, inArray() {}, sql,
+    ensureVariantTables() {}, ensureStockTrackingTables() {},
+    CheckoutError: class extends Error { constructor(message: string, readonly status?: number) {super(message);} },
+    koshaBookingsTable: {}, serviceOrdersTable: {}, productsTable: {}, entityTimelineTable: {},
+    bookingOperationsState: (details: { bookingOperations?: object }) => details.bookingOperations ?? {},
+    getSoundStoreProducts: () => [],
+    bookingApprovedPaid: (_: string, id: number, db: typeof tx) => {
+      assert.equal(id, 7);
+      assert.equal(db, tx);
+      return approved;
+    },
+    reserveStockForSource: async (_: string, id: number, _label: string, items: unknown[], _actor: unknown, options: {verify: (db: typeof tx) => unknown}, db: typeof tx) => {
+      assert.equal(id, 7);
+      assert.equal(db, tx);
+      await options.verify(db);
+      holds = items;
+    },
+    assertBookingLinesFitWarehouses() {}, checkAvailability: () => ({ok: true}),
+    releaseReservations: (_: string, id: number, _actor: unknown, db: typeof tx) => {
+      assert.equal(id, 7);
+      assert.equal(db, tx);
+      holds = [];
+    },
+    bookingTotalWithProductCharge, workspaceProductLineAmount, money: Number,
+    actor: () => ({}), erpActorFromAdmin: () => ({id: 1, name: "test"}),
+    saveBookingOperations: (_: unknown, operations: object, db: typeof tx) => {
+      assert.equal(db, tx);
+      if ("bookingDetails" in row) row.bookingDetails = {bookingOperations: operations};
+      else row.customFields = {bookingOperations: operations};
+    },
+    reconcilePaymentState: (db: typeof tx, identity: { sourceType: string; sourceId: number }) => {
+      assert.equal(db, tx);
+      assert.equal(identity.sourceType, entityType);
+      assert.equal(identity.sourceId, 7);
+      if (failPosting) throw new Error("simulated snapshot failure");
+      remaining = Number(row.totalAmount) - approved;
+    },
+  };
+  const change = vm.runInNewContext(implementation + "\nchangeWorkspaceBookingProducts", sandbox);
+  const reference = { source: sourceType, entityType, id: 7 };
+  const products = {action: "reserve", items: [{ productId: 3, quantity: 2, unitPrice: 22000, discount: 4000 }]};
+  await change(reference, {}, products);
+  assert.equal(row.totalAmount, "200000");
+  assert.equal(remaining, 150000);
+  assert.equal(holds.length, 1);
+  await change(reference, {}, products);
+  assert.equal(row.totalAmount, "200000");
+  assert.equal(holds.length, 1);
+
+  failPosting = true;
+  await assert.rejects(() => change(reference, {}, {action: "release"}), /simulated snapshot failure/);
+  assert.equal(row.totalAmount, "200000");
+  assert.equal(holds.length, 1);
+  assert.equal(remaining, 150000);
+  failPosting = false;
+  await change(reference, {}, {action: "release"});
+  assert.equal(row.totalAmount, "160000");
+  assert.equal(remaining, 110000);
+  assert.equal(holds.length, 0);
+
+  approved = 0;
+  await assert.rejects(() => change(reference, {}, products), /مطابقة/);
+  assert.equal(row.totalAmount, "160000");
+  assert.equal(holds.length, 0);
+  approved = 50000;
+  row = booking({sourceType: "sales_invoice", salesInvoiceId: 30});
+  await assert.rejects(() => change(reference, {}, products), /للمستند الأصلي/);
+  assert.equal(holds.length, 0);
+}
+
+console.log("PASS workspace product charges: original booking/cash identity, reserve/release, no double-charge retry, atomic rollback, older unexplained payment and invoice ownership (controlled IO)");
