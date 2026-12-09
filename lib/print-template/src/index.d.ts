@@ -46,6 +46,8 @@ export type SalesInvoiceThermalInput = {
   showAddress?: boolean;
   horizontalOffsetMm?: number | string | null;
   verticalOffsetMm?: number | string | null;
+  /** CSS that loads the receipt font (an @font-face for a bundled file). Omitted: Cairo from Google Fonts. */
+  fontCss?: string | null;
 };
 
 export function toLatinDigits(value: unknown): string;
@@ -62,6 +64,7 @@ export function salesInvoiceThermalCss(
   orientation?: "portrait" | "landscape",
   customWidthMm?: number | string | null,
   customHeightMm?: number | string | null,
+  fontCss?: string | null,
 ): string;
 export function buildSalesInvoiceThermalHtml(
   input: SalesInvoiceThermalInput,

@@ -381,6 +381,7 @@ export function createSalesInvoiceThermalPdfElement(
   input: SalesInvoiceReceiptInput,
 ): HTMLDivElement {
   const documentHtml = buildSalesInvoiceThermalHtml({
+    fontCss: localCairoFontFace(),
     paperSize: input.paperSize === "58mm" ? "58mm" : "80mm",
     invoiceNo: input.invoiceNo,
     issuedAt: input.issuedAt,
@@ -435,6 +436,7 @@ export function buildSalesInvoiceDocumentHtml(
   // so browser printing and the AJN Print Agent stay byte-identical.
   if (isThermal) {
     return buildSalesInvoiceThermalHtml({
+      fontCss: localCairoFontFace(),
       paperSize: input.paperSize as "58mm" | "80mm",
       invoiceNo: input.invoiceNo,
       issuedAt: input.issuedAt,

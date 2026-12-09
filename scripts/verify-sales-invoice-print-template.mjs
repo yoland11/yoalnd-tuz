@@ -107,7 +107,26 @@ const compact58Receipt = buildSalesInvoiceThermalHtml({
   paid: "0",
   remaining: "37500",
 });
+const localFontReceipt = buildSalesInvoiceThermalHtml({
+  paperSize: "80mm",
+  invoiceNo: "SI-FONT-1",
+  items: [],
+  total: "0",
+  paid: "0",
+  remaining: "0",
+  fontCss: "@font-face{font-family:'Cairo';src:url('/fonts/Cairo-Variable.ttf') format('truetype')}",
+});
 const checks = [
+  [
+    "Browser receipts use the bundled Cairo font (no Google Fonts request offline)",
+    localFontReceipt.includes("/fonts/Cairo-Variable.ttf") &&
+      !localFontReceipt.includes("fonts.googleapis.com") &&
+      (printHelpersSource.match(/fontCss: localCairoFontFace\(\)/g) ?? []).length === 2,
+  ],
+  [
+    "Print Agent receipts (no fontCss) keep their font import unchanged",
+    html.includes("@import url('https://fonts.googleapis.com/css2?family=Cairo:wght@500;600;700;800;900&display=swap');"),
+  ],
   ["Latin number helper", formatLatinNumber("١٢٣٤٥٦٧٫٥") === "1,234,567.5"],
   [
     "Latin digit normalization",
