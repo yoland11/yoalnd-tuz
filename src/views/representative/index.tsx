@@ -12,6 +12,7 @@ import {
   WalletCards,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { PageRefreshButton } from "@/components/page-refresh-button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -208,6 +209,7 @@ function Shell({
             <span className="grid h-9 w-9 place-items-center rounded-full bg-[#fbeff2] text-xs font-bold text-[#7b1e3a]">
               {initials(user.fullName || user.username)}
             </span>
+            <PageRefreshButton />
             <Button
               variant="ghost"
               size="icon"

@@ -1,4 +1,5 @@
 import { Button } from "@/components/ui/button";
+import { PageRefreshButton } from "@/components/page-refresh-button";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation } from "wouter";
@@ -1306,6 +1307,7 @@ export function AdminLayout({
       </aside>
       <div className="hidden md:flex fixed left-6 top-5 z-30 h-10 shrink-0 items-center gap-2">
         <PortalFavoritesButton onClick={openFavorites} />
+        <PageRefreshButton />
         <AdminGlobalSearch />
         <AdminNotificationsBell />
       </div>
@@ -1344,6 +1346,7 @@ export function AdminLayout({
           </div>
           <div className="flex shrink-0 items-center gap-1">
             <PortalFavoritesButton onClick={openFavorites} />
+            <PageRefreshButton />
             <AdminGlobalSearch />
             <AdminNotificationsBell />
           </div>
