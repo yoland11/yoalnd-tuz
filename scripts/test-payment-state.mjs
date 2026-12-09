@@ -45,6 +45,29 @@ check("receipt posting refuses money above a document's total", cashBox.includes
 check("over-collection guard covers customer collections only", cashBox.includes('if (direction !== "revenue" || paymentCollectionDirection(state.sourceType) !== "revenue") return;'));
 check("receipt vouchers, collections and old-voucher links check pending-aware headroom", (api.match(/await readCollectionHeadroom\(/g) ?? []).length >= 3 && api.includes("plannedBySource"));
 check("payment sync counts manual reversals chained to its rows", cashBox.includes("WITH RECURSIVE chain AS (") && cashBox.includes("SELECT f.id FROM financial_transactions f JOIN chain c ON f.reversed_transaction_id = c.id"));
+// Customer credit (receipt money kept unallocated) settling open documents. Dec 2026: 43 vouchers
+// (15.9M) were saved as credit from the statement while the same customers' invoices stayed unpaid.
+const creditApply = readFileSync("src/server/customer-credit-application.ts", "utf8");
+const statement = readFileSync("src/views/admin/customer-statement.tsx", "utf8");
+check("credit application serializes per customer and locks the credit rows", creditApply.includes("pg_advisory_xact_lock(hashtext(") && creditApply.includes("FOR UPDATE OF a"));
+check("credit application locks each document and re-checks pending-aware headroom", /await reconcilePaymentState\(tx, \{ sourceType: line\.sourceType, sourceId: line\.sourceId \}\);\s*const headroom = await readCollectionHeadroom\(tx, line\.sourceType, line\.sourceId\);/.test(creditApply));
+check("credit application keeps each voucher's total (credit row shrinks, document row added on the same voucher)", creditApply.includes("SET reversed_amount = coalesce(reversed_amount::numeric, 0) + ${take}") && creditApply.includes("VALUES (${Number(source.receipt_voucher_id)}, ${customer.id}, ${line.sourceType}, ${line.sourceId}, ${take}, now())"));
+check("credit application reconciles every document and refuses over-collection", creditApply.includes("const state = await reconcilePaymentState(tx, { sourceType: line.sourceType, sourceId: line.sourceId });") && creditApply.includes("money(state.collectedAmount) > money(state.totalAmount) + 0.005"));
+check("credit application only settles documents of the same customer account", creditApply.includes("await getCustomerAccountDocuments(customer, tx)") && creditApply.includes("لا يتبع لهذا العميل"));
+check("credit application is audited and manager-only", creditApply.includes("'customer_credit_applied'") && api.includes("توزيع رصيد العميل على السجلات متاح للمدير فقط.") && /db\.transaction\(\(tx\) =>\s*applyCustomerCredit\(/.test(api));
+check("statement receipts settle the oldest open records before keeping credit", statement.includes("allocations: receiptPlan.map(") && statement.includes("planOldestFirst(") && statement.includes('doc.linkedById && doc.sourceType !== "service_order"'));
+{
+  const { planOldestFirst } = await import("../src/lib/oldest-first-plan.ts");
+  const docs = [
+    { sourceType: "sales_invoice", sourceId: 3, date: "2026-09-01", available: 50, supported: true },
+    { sourceType: "sales_invoice", sourceId: 1, date: "2026-07-01", available: 30, supported: true },
+    { sourceType: "sales_invoice", sourceId: 2, date: "2026-08-01", available: 0, supported: true },
+    { sourceType: "research_order", sourceId: 9, date: "2026-06-01", available: 99, supported: false },
+  ];
+  const plan = planOldestFirst(60, docs);
+  check("oldest-first plan skips unsupported and full documents and never exceeds the amount", plan.length === 2 && plan[0].sourceId === 1 && plan[0].amount === 30 && plan[1].sourceId === 3 && plan[1].amount === 30);
+  check("oldest-first plan of more money than debt settles everything once", planOldestFirst(1000, docs).reduce((sum, line) => sum + line.amount, 0) === 80);
+}
 check("payment-state regression test is part of the critical gate", critical.includes("Payment-state reconciliation invariant") && critical.includes("test:payment-state"));
 check("payment-status audit is read-only and never falls back to an application URL", audit.includes("BEGIN READ ONLY") && audit.includes("AJN_SCHEMA_DATABASE_URL") && !audit.includes("process.env.DATABASE_URL") && !audit.includes("process.env.TEST_DATABASE_URL"));
 check("pending approval is not reported as an official unpaid mismatch", audit.includes("pending_approval") && audit.includes("approved_paid <= 0"));

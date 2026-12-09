@@ -81,6 +81,7 @@ import {reviewPreparationTask} from "./booking-preparation-review";
 import { bookingEvidenceWriteSql } from "./booking-operations-write-guard";
 import { readTransportPlan,validateTransportPlan,prepareTransportPlanSave,TransportPlanError,type TransportPlan } from "@/lib/booking-transport-plan";
 import { readCollectionHeadroom, reconcilePaymentState } from "./payment-state";
+import { applyCustomerCredit, CustomerCreditApplicationError, previewCustomerCreditApplication } from "./customer-credit-application";
 import { readTransportReceipt,projectVehicleTransportBooking } from "./booking-transport-receipt";
 import { readVehicleTransportPlans,addPlanVehicleStats,assertPlanFitsPartnershipLedger,type VehicleTransportFinancialTrip } from "./vehicle-transport-plans";
 import { PartnerShareError, assertPayoutFits, buildPartnerMonths, isMonth, lastDayOfMonth, monthRange, partnerBalance, percentToBasisPoints, settleMonths, termForMonth, toFils, fromFils, type PartnerTerm, type PayoutSlice } from "@/lib/vehicle-partner-share";
@@ -74363,6 +74364,14 @@ async function handleAccounting(
           })),
         );
       }
+      // Preview of moving a customer's unallocated receipt credit onto their open documents (oldest first).
+      if (parts[2] === "credit-application") {
+        const customerId = int(req.nextUrl.searchParams.get("customerId") ?? undefined);
+        if (!customerId) return error("العميل مطلوب", 400);
+        const customer = await db.query.customersTable.findFirst({ where: eq(customersTable.id, customerId) });
+        if (!customer) return error("العميل غير موجود", 404);
+        return json(await previewCustomerCreditApplication(db, { id: customer.id, phone: customer.phone }));
+      }
       if (parts[2] === "open-records") {
         const accountType =
           req.nextUrl.searchParams.get("accountType") === "supplier"
@@ -74508,6 +74517,49 @@ async function handleAccounting(
                   normalizedSearchPhone),
           ),
       );
+    }
+    if (method === "POST" && parts[2] === "credit-application") {
+      // Settles open documents from money the customer already paid (kept as credit). Moves no cash.
+      if (!(auth.role === "admin" || auth.role === "manager"))
+        return error("توزيع رصيد العميل على السجلات متاح للمدير فقط.", 403);
+      const payload = z
+        .object({
+          customerId: z.coerce.number().int().positive(),
+          lines: z
+            .array(
+              z.object({
+                sourceType: z.string().trim().min(1).max(40),
+                sourceId: z.coerce.number().int().positive(),
+                amount: voucherAmountSchema,
+              }),
+            )
+            .min(1)
+            .max(500),
+        })
+        .safeParse(await body(req));
+      if (!payload.success) return validationError("receipt-vouchers.credit-application", payload);
+      const customer = await db.query.customersTable.findFirst({ where: eq(customersTable.id, payload.data.customerId) });
+      if (!customer) return error("العميل غير موجود", 404);
+      const requestId = makeRequestId();
+      try {
+        const result = await db.transaction((tx) =>
+          applyCustomerCredit(tx, { id: customer.id, phone: customer.phone }, payload.data.lines, actor(auth)),
+        );
+        void logAdminActivity(req, "customer_credit_applied", "customer", customer.id, {
+          appliedTotal: result.appliedTotal,
+          documents: [...new Set(result.applied.map((row) => `${row.sourceType}:${row.sourceId}`))].length,
+          requestId,
+        });
+        return json({ ok: true, ...result });
+      } catch (err: any) {
+        if (err instanceof CustomerCreditApplicationError) {
+          console.warn("customer credit application refused", { requestId, customerId: customer.id, status: err.status });
+          return error(err.message, err.status, { requestId, code: err.status === 409 ? "CONFLICT" : undefined, retryable: false });
+        }
+        console.error("customer credit application failed", { requestId, customerId: customer.id, message: err?.message, code: err?.code });
+        const safe = accountingMutationError(err, "تعذر توزيع رصيد العميل. لم يتغيّر شيء.");
+        return error(safe.message, safe.status, { requestId });
+      }
     }
     if (method === "POST") {
       if (parts[2] === "reconciliation") {

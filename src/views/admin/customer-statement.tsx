@@ -1,11 +1,12 @@
 import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDownCircle, ArrowUpCircle, Download, FileText, Loader2, MessageCircle, Wallet } from "lucide-react";
+import { ArrowDownCircle, ArrowUpCircle, Coins, Download, FileText, Loader2, MessageCircle, Wallet } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { downloadElementPdf } from "@/lib/pdf";
-import { adminFetch, apiErrorMessage, formatCurrency } from "./_lib";
+import { adminFetch, AjNApiError, apiErrorMessage, formatCurrency } from "./_lib";
+import { planOldestFirst } from "@/lib/oldest-first-plan";
 import { DateField } from "@/components/ui/date-field";
 
 const VOUCHER_METHODS: Array<[string, string]> = [
@@ -33,6 +34,38 @@ type StatementEntry = {
   credit: number;
   balance: number;
 };
+
+type CreditDocument = {
+  sourceType: string;
+  sourceId: number;
+  reference: string;
+  date: string | null;
+  total: number;
+  remaining: number;
+  available: number;
+  supported: boolean;
+  linkedById: boolean;
+};
+
+type CreditPreview = {
+  customerId: number;
+  availableCredit: number;
+  documents: CreditDocument[];
+  plan: Array<{ sourceType: string; sourceId: number; reference: string; date: string | null; amount: number }>;
+  planTotal: number;
+  creditLeft: number;
+};
+
+const DOCUMENT_LABEL: Record<string, string> = {
+  sales_invoice: "فاتورة",
+  kosha_booking: "حجز كوشة",
+  service_order: "طلب خدمة",
+  order: "طلب متجر",
+  rental_order: "إيجار",
+};
+
+/** A receipt voucher accepts at most this many distribution lines; the rest stays customer credit. */
+const MAX_RECEIPT_LINES = 100;
 
 const fmtDate = (value: string | null) =>
   value
@@ -82,6 +115,57 @@ export function CustomerStatement({
   const [voucherNote, setVoucherNote] = useState("");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
+  const [autoAllocate, setAutoAllocate] = useState(true);
+  const [creditOpen, setCreditOpen] = useState(false);
+
+  // Money the customer already paid that sits as unallocated credit, and the open records it can settle.
+  const creditQuery = useQuery<CreditPreview>({
+    queryKey: ["admin", "customer-credit-application", customerId],
+    queryFn: () => adminFetch(`/admin/receipt-vouchers/credit-application?customerId=${customerId}`),
+    enabled: Boolean(customerId),
+    staleTime: 15_000,
+    retry: (count, cause) => !(cause instanceof AjNApiError && cause.status === 403) && count < 2,
+  });
+  const creditForbidden = creditQuery.error instanceof AjNApiError && creditQuery.error.status === 403;
+  const credit = creditQuery.data;
+
+  const refreshAccount = () => {
+    queryClient.invalidateQueries({ queryKey: ["admin", "customer-statement", customerId] });
+    queryClient.invalidateQueries({ queryKey: ["admin", "customer-credit-application", customerId] });
+    queryClient.invalidateQueries({ queryKey: ["admin", "customer-account"] });
+    queryClient.invalidateQueries({ queryKey: ["admin", "customer", customerId] });
+    queryClient.invalidateQueries({ queryKey: ["admin", "receipt-vouchers"] });
+  };
+
+  // A receipt from the statement settles the oldest open records first; only the excess stays credit.
+  const receiptPlan =
+    voucherType === "receipt" && autoAllocate && credit
+      ? planOldestFirst(
+          Number(voucherAmount) || 0,
+          // Service orders are matched by phone when a receipt posts; they are settled from credit instead.
+          credit.documents.filter((doc) => doc.linkedById && doc.sourceType !== "service_order"),
+        ).slice(0, MAX_RECEIPT_LINES)
+      : [];
+  const receiptPlanTotal = receiptPlan.reduce((sum, line) => sum + line.amount, 0);
+
+  const applyCredit = useMutation({
+    mutationFn: (lines: CreditPreview["plan"]) =>
+      adminFetch<{ appliedTotal: number; creditLeft: number }>("/admin/receipt-vouchers/credit-application", {
+        method: "POST",
+        body: JSON.stringify({
+          customerId,
+          lines: lines.map(({ sourceType, sourceId, amount }) => ({ sourceType, sourceId, amount })),
+        }),
+      }),
+    onSuccess: (result, lines) => {
+      toast.success(`تم توزيع ${formatCurrency(result.appliedTotal)} على ${lines.length} سجل`, {
+        description: result.creditLeft > 0 ? `بقي للعميل رصيد ${formatCurrency(result.creditLeft)}` : undefined,
+      });
+      setCreditOpen(false);
+      refreshAccount();
+    },
+    onError: (error) => toast.error(apiErrorMessage(error, "تعذّر توزيع الرصيد")),
+  });
 
   const submitVoucher = useMutation({
     mutationFn: () => {
@@ -101,6 +185,7 @@ export function CustomerStatement({
             payerName: customerName || "",
             customerPhone: customerPhone || "",
             method: voucherMethod,
+            allocations: receiptPlan.map(({ sourceType, sourceId, amount }) => ({ sourceType, sourceId, amount })),
             saveRemainderAsCredit: true,
             notes: voucherNote || undefined,
           }),
@@ -123,9 +208,7 @@ export function CustomerStatement({
     onSuccess: () => {
       toast.success(voucherType === "receipt" ? "تم تسجيل سند القبض" : "تم تسجيل سند الصرف");
       setVoucherOpen(false);
-      queryClient.invalidateQueries({ queryKey: ["admin", "customer-statement", customerId] });
-      queryClient.invalidateQueries({ queryKey: ["admin", "customer-account"] });
-      queryClient.invalidateQueries({ queryKey: ["admin", "receipt-vouchers"] });
+      refreshAccount();
       queryClient.invalidateQueries({ queryKey: ["admin", "payment-vouchers"] });
     },
     onError: (error) => toast.error(apiErrorMessage(error, "تعذّر حفظ السند")),
@@ -151,6 +234,7 @@ export function CustomerStatement({
     setVoucherAmount(String(Math.max(0, Math.round(currentBalance)) || ""));
     setVoucherMethod("cash");
     setVoucherNote("");
+    setAutoAllocate(true);
     setVoucherOpen(true);
   };
 
@@ -206,6 +290,23 @@ export function CustomerStatement({
           </Button>
         </div>
       </div>
+      {credit && credit.availableCredit > 0.005 ? (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/25 bg-primary/5 px-3 py-2 text-xs">
+          <p className="text-foreground">
+            للعميل رصيد غير موزّع <b className="tabular-nums" dir="ltr">{formatCurrency(credit.availableCredit)}</b>
+            {credit.plan.length
+              ? <>، ويغطي {credit.plan.length} سجل مفتوح عليه (<span className="tabular-nums" dir="ltr">{formatCurrency(credit.planTotal)}</span>).</>
+              : "، وما عليه سجلات مفتوحة يتوزّع عليها."}
+          </p>
+          {credit.plan.length ? (
+            <Button type="button" size="sm" variant="outline" onClick={() => setCreditOpen(true)}>
+              <Coins className="h-3.5 w-3.5" /> توزيع الرصيد على السجلات
+            </Button>
+          ) : null}
+        </div>
+      ) : creditQuery.isError && !creditForbidden ? (
+        <p className="mb-3 text-xs text-status-danger">تعذّر قراءة رصيد العميل غير الموزّع. {apiErrorMessage(creditQuery.error, "")}</p>
+      ) : null}
       {query.isLoading ? (
         <p className="text-xs text-muted-foreground">جارٍ تحميل كشف الحساب…</p>
       ) : query.isError ? (
@@ -366,6 +467,33 @@ export function CustomerStatement({
                 autoFocus
               />
             </label>
+            {voucherType === "receipt" && credit && credit.documents.some((doc) => doc.linkedById && doc.sourceType !== "service_order" && doc.supported && doc.available > 0.005) ? (
+              <div className="rounded-lg border border-border/40 bg-background/60 px-3 py-2 text-xs">
+                <label className="flex items-center gap-2 font-medium text-foreground">
+                  <input type="checkbox" checked={autoAllocate} onChange={(event) => setAutoAllocate(event.target.checked)} />
+                  تسديد أقدم السجلات المفتوحة بهذا المبلغ
+                </label>
+                {autoAllocate && receiptPlan.length ? (
+                  <ul className="mt-2 space-y-1 text-muted-foreground">
+                    {receiptPlan.slice(0, 4).map((line) => (
+                      <li key={`${line.sourceType}:${line.sourceId}`} className="flex justify-between gap-2">
+                        <span>{DOCUMENT_LABEL[line.sourceType] ?? "سجل"} <bdi dir="ltr">{line.reference}</bdi> · {fmtDate(line.date)}</span>
+                        <span className="tabular-nums text-foreground" dir="ltr">{formatCurrency(line.amount)}</span>
+                      </li>
+                    ))}
+                    {receiptPlan.length > 4 ? <li>و{receiptPlan.length - 4} سجل آخر</li> : null}
+                    {Number(voucherAmount) - receiptPlanTotal > 0.005 ? (
+                      <li className="flex justify-between gap-2 border-t border-border/30 pt-1">
+                        <span>يبقى رصيداً للعميل</span>
+                        <span className="tabular-nums" dir="ltr">{formatCurrency(Number(voucherAmount) - receiptPlanTotal)}</span>
+                      </li>
+                    ) : null}
+                  </ul>
+                ) : !autoAllocate ? (
+                  <p className="mt-1 text-muted-foreground">المبلغ كله يُحفظ رصيداً للعميل.</p>
+                ) : null}
+              </div>
+            ) : null}
             <label className="block text-sm">
               <span className="mb-1 block font-medium">طريقة الدفع</span>
               <select
@@ -389,11 +517,73 @@ export function CustomerStatement({
           <DialogFooter>
             <Button variant="outline" onClick={() => setVoucherOpen(false)}>إلغاء</Button>
             <Button
-              disabled={submitVoucher.isPending || !(Number(voucherAmount) > 0)}
+              disabled={submitVoucher.isPending || !(Number(voucherAmount) > 0) || (voucherType === "receipt" && creditQuery.isLoading)}
               onClick={() => submitVoucher.mutate()}
               className={voucherType === "receipt" ? "bg-status-success text-white hover:bg-status-success/90" : "bg-status-danger text-white hover:bg-status-danger/90"}
             >
               {submitVoucher.isPending ? "جارٍ الحفظ…" : voucherType === "receipt" ? "تسجيل القبض" : "تسجيل الصرف"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={creditOpen} onOpenChange={(open) => !open && !applyCredit.isPending && setCreditOpen(false)}>
+        <DialogContent dir="rtl" className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>توزيع رصيد العميل على السجلات المفتوحة</DialogTitle>
+            <DialogDescription>
+              هذا المبلغ مقبوض سابقاً بسندات قبض ومحفوظ رصيداً للعميل. التوزيع ما يحرّك الصندوق: السجلات تصير مدفوعة من هذا الرصيد، الأقدم أولاً.
+              {customerName ? ` · ${customerName}` : ""}
+            </DialogDescription>
+          </DialogHeader>
+          {credit ? (
+            <div className="space-y-3">
+              <div className="grid grid-cols-3 gap-2 text-xs">
+                {[
+                  ["الرصيد المتاح", credit.availableCredit],
+                  [`يتوزّع على ${credit.plan.length} سجل`, credit.planTotal],
+                  ["يبقى رصيداً للعميل", credit.creditLeft],
+                ].map(([label, value]) => (
+                  <div key={String(label)} className="rounded-lg border border-border/40 bg-background/60 px-3 py-2">
+                    <span className="block text-muted-foreground">{label}</span>
+                    <b className="block whitespace-nowrap tabular-nums text-xs text-foreground sm:text-sm" dir="ltr">{formatCurrency(Number(value))}</b>
+                  </div>
+                ))}
+              </div>
+              <div className="max-h-[50vh] overflow-auto rounded-lg border border-border/30">
+                <table className="w-full text-right text-xs">
+                  <thead className="sticky top-0 bg-muted text-muted-foreground">
+                    <tr>
+                      <th className="p-2 font-semibold">السجل</th>
+                      <th className="p-2 font-semibold">التاريخ</th>
+                      <th className="hidden p-2 font-semibold sm:table-cell">الباقي عليه</th>
+                      <th className="p-2 font-semibold">يُسدَّد</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {credit.plan.map((line) => {
+                      const doc = credit.documents.find((item) => item.sourceType === line.sourceType && item.sourceId === line.sourceId);
+                      return (
+                        <tr key={`${line.sourceType}:${line.sourceId}`} className="border-t border-border/20">
+                          <td className="p-2">{DOCUMENT_LABEL[line.sourceType] ?? "سجل"} <bdi dir="ltr" className="whitespace-nowrap">{line.reference}</bdi></td>
+                          <td className="p-2 whitespace-nowrap">{fmtDate(line.date)}</td>
+                          <td className="hidden whitespace-nowrap p-2 tabular-nums sm:table-cell" dir="ltr">{formatCurrency(doc?.remaining ?? line.amount)}</td>
+                          <td className="whitespace-nowrap p-2 tabular-nums font-semibold text-status-success" dir="ltr">{formatCurrency(line.amount)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : null}
+          <DialogFooter>
+            <Button variant="outline" disabled={applyCredit.isPending} onClick={() => setCreditOpen(false)}>إلغاء</Button>
+            <Button
+              disabled={applyCredit.isPending || !credit?.plan.length}
+              onClick={() => credit && applyCredit.mutate(credit.plan)}
+            >
+              {applyCredit.isPending ? "جارٍ التوزيع…" : `توزيع ${formatCurrency(credit?.planTotal ?? 0)}`}
             </Button>
           </DialogFooter>
         </DialogContent>
