@@ -80,7 +80,7 @@ import {sendBookingReminders} from "./booking-reminders";
 import {reviewPreparationTask} from "./booking-preparation-review";
 import { bookingEvidenceWriteSql } from "./booking-operations-write-guard";
 import { readTransportPlan,validateTransportPlan,prepareTransportPlanSave,TransportPlanError,type TransportPlan } from "@/lib/booking-transport-plan";
-import { reconcilePaymentState } from "./payment-state";
+import { readCollectionHeadroom, reconcilePaymentState } from "./payment-state";
 import { readTransportReceipt,projectVehicleTransportBooking } from "./booking-transport-receipt";
 import { readVehicleTransportPlans,addPlanVehicleStats,assertPlanFitsPartnershipLedger,type VehicleTransportFinancialTrip } from "./vehicle-transport-plans";
 import { PartnerShareError, assertPayoutFits, buildPartnerMonths, isMonth, lastDayOfMonth, monthRange, partnerBalance, percentToBasisPoints, settleMonths, termForMonth, toFils, fromFils, type PartnerTerm, type PayoutSlice } from "@/lib/vehicle-partner-share";
@@ -63187,6 +63187,20 @@ async function handleCollections(
       `المبلغ أكبر من المتبقي (${formatCurrency(before.remaining)})`,
       400,
     );
+  // Approved money minus what is already waiting for approval on this record: a second collection
+  // of the same money (this screen, a receipt voucher, or the invoice's own payment) is refused here
+  // instead of being approved twice later.
+  const headroom = await readCollectionHeadroom(db, data.sourceType, data.sourceId);
+  if (headroom && amount > headroom.available + 0.005) {
+    const waiting = money(headroom.pendingRequests + headroom.pendingReceipts);
+    return error(
+      waiting > 0
+        ? `على هذا السجل مبلغ ${formatCurrency(waiting)} بانتظار الاعتماد. اعتمده أو ارفضه أولاً؛ المتاح للتحصيل الآن ${formatCurrency(headroom.available)}.`
+        : `المبلغ أكبر من المتبقي على السجل (${formatCurrency(headroom.available)}). سجّل الزيادة بسند قبض كرصيد للعميل.`,
+      409,
+      { code: "CONFLICT", retryable: false },
+    );
+  }
 
   const { paid, remaining, paymentStatus } = salesInvoicePaymentProjection(
     before.total,
@@ -74535,6 +74549,11 @@ async function handleAccounting(
               throw new Error(
                 "مبلغ السند أكبر من المتبقي في الحجز. راجع التوزيع يدوياً.",
               );
+            const headroom = await readCollectionHeadroom(tx, "kosha_booking", Number(booking.id));
+            if (headroom && amount > headroom.available + 0.005)
+              throw new Error(
+                `على الحجز مبالغ بانتظار الاعتماد؛ المتاح للربط الآن ${formatCurrency(headroom.available)}. اعتمدها أو ارفضها أولاً.`,
+              );
             const posted =
               voucher.approval_status === "executed" ? new Date() : null;
             if (booking.customer_id == null)
@@ -74695,8 +74714,9 @@ async function handleAccounting(
               eq(salesInvoicesTable.customerId, customer.id),
             ),
           });
-          // Overpayments are valid and shown explicitly on the invoice. Ownership
-          // is still enforced server-side; only the amount cap is removed.
+          // Ownership here; the amount is capped by the shared headroom check below. An excess
+          // belongs in the customer's credit (saveRemainderAsCredit): the canonical snapshot caps
+          // "paid" at the total, so an invoice overpayment was silently counted twice in cash.
           if (!row) return error("الفاتورة المحددة لا تتبع للعميل.", 400);
         } else if (allocation.sourceType === "order") {
           const row = await db.query.ordersTable.findFirst({
@@ -74780,6 +74800,25 @@ async function handleAccounting(
               400,
             );
         }
+      }
+      // The remaining amounts above count approved money only. A payment still waiting for approval
+      // on the same record (or another unapproved receipt) is the same customer money: allowing this
+      // receipt too got both approved later and the record paid twice (SI-2612-00031, 2026-12-05).
+      const plannedBySource = new Map<string, number>();
+      for (const allocation of allocations) {
+        const key = `${allocation.sourceType}:${allocation.sourceId}`;
+        const planned = money((plannedBySource.get(key) ?? 0) + money(allocation.amount));
+        plannedBySource.set(key, planned);
+        const headroom = await readCollectionHeadroom(db, allocation.sourceType, allocation.sourceId);
+        if (!headroom || planned <= headroom.available + 0.005) continue;
+        const waiting = money(headroom.pendingRequests + headroom.pendingReceipts);
+        return error(
+          waiting > 0
+            ? `على هذا السجل مبلغ ${formatCurrency(waiting)} بانتظار الاعتماد (دفعة أو سند قبض آخر). اعتمده أو ارفضه أولاً؛ المتاح لهذا السند الآن ${formatCurrency(headroom.available)}، والزيادة تُحفظ رصيداً للعميل.`
+            : `مبلغ التوزيع أكبر من المتبقي على السجل (${formatCurrency(headroom.available)}). احفظ الزيادة رصيداً للعميل.`,
+          409,
+          { code: "CONFLICT", retryable: false },
+        );
       }
       const allocationRows = [
         ...allocations,

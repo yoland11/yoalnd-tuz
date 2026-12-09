@@ -35,7 +35,7 @@ import {
   photographyPaymentRequestsTable,
   vehicleExpensesTable,
 } from "@workspace/db";
-import { isPaymentStateSourceType, reconcilePaymentState } from "./payment-state";
+import { isPaymentStateSourceType, paymentCollectionDirection, reconcilePaymentState } from "./payment-state";
 import { lockGraduationPaymentSource } from "./graduation-write-guard";
 import { guardResearchFinancialApproval, lockResearchPaymentSources as lockResearchPaymentSourcesRaw, researchOrderForInvoice } from "./research-payment-state";
 import { ResearchFinanceError } from "./research-payment-rules";
@@ -835,6 +835,38 @@ async function reverseReceiptVoucherAllocations(
     await reconcilePaymentState(tx, source);
 }
 
+const COLLECTION_DOCUMENT_LABEL: Record<string, string> = {
+  sales_invoice: "فاتورة المبيعات", kosha_booking: "حجز الكوشة",
+  order: "طلب المتجر", service_order: "طلب الخدمة", graduation_order: "طلب التخرج",
+  photography_order: "طلب التصوير", rental_order: "طلب الإيجار", research_order: "طلب البحث",
+};
+
+/**
+ * Approved money on a document may never exceed its total. The canonical snapshot caps "paid" at the
+ * total, so an excess would vanish from the document while the cash box counted it: the same payment
+ * recorded twice (a cashier payment approved after a receipt voucher already paid the invoice). Throwing
+ * here rolls back the whole approval: cash box, journal and allocations. Refunds and reversals reduce
+ * money and are never blocked; supplier documents and sources without the canonical figure (research,
+ * partnership) are skipped.
+ */
+function assertNotOverCollected(
+  state: { sourceType: string; sourceId: number; totalAmount: string; collectedAmount?: string } | null,
+  direction: string | null | undefined,
+) {
+  if (!state || state.collectedAmount == null) return;
+  // Customer collections only: supplier payments keep their existing behaviour.
+  if (direction !== "revenue" || paymentCollectionDirection(state.sourceType) !== "revenue") return;
+  const collected = money(state.collectedAmount);
+  const total = money(state.totalAmount);
+  if (collected <= total + 0.005) return;
+  const label = COLLECTION_DOCUMENT_LABEL[state.sourceType] ?? "السجل";
+  throw new FinancialApprovalError(
+    `لا يمكن اعتماد هذا المبلغ: مجموع المقبوض على ${label} رقم ${state.sourceId} سيصبح ${iqd(collected)} وإجماليه ${iqd(total)}. ` +
+      "على الأغلب المبلغ مسجّل مسبقاً (بدفعة أو بسند قبض)؛ ارفض الطلب، أو اجعل الزيادة رصيداً للعميل.",
+    409,
+  );
+}
+
 /** Posts the receipt plan inside the same transaction as cashbox and journal. */
 async function postReceiptVoucherAllocations(tx: any, voucherId: number, amount: number) {
   const result = await tx.execute(sql`
@@ -937,8 +969,9 @@ async function postReceiptVoucherAllocations(tx: any, voucherId: number, amount:
       sourcesToReconcile.set(`${allocation.source_type}:${allocation.source_id}`, { sourceType: allocation.source_type, sourceId: Number(allocation.source_id) });
   }
   await tx.execute(sql`UPDATE receipt_voucher_allocations SET posted_at = now() WHERE receipt_voucher_id = ${voucherId} AND posted_at IS NULL`);
+  // A receipt always adds money; sales invoices had no remaining-amount check above.
   for (const source of sourcesToReconcile.values())
-    await reconcilePaymentState(tx, source);
+    assertNotOverCollected(await reconcilePaymentState(tx, source), paymentCollectionDirection(source.sourceType));
   return allocations;
 }
 
@@ -1304,7 +1337,10 @@ async function executePendingFinancialTransaction(
       // and side effects. The final financial snapshot is always rebuilt from
       // approved records, never from an incremented client/request value.
       if (isPaymentStateSourceType(transaction.sourceType))
-        await reconcilePaymentState(tx, { sourceType: transaction.sourceType, sourceId });
+        assertNotOverCollected(
+          await reconcilePaymentState(tx, { sourceType: transaction.sourceType, sourceId }),
+          transaction.direction,
+        );
     }
 
     if (partnershipCash) {
@@ -2560,7 +2596,7 @@ export async function syncSourcePaymentTarget(
       ),
     )
     .orderBy(desc(financialTransactionsTable.id));
-  const executedSigned = rows
+  let executedSigned = rows
     .filter((row) => row.approvalStatus === "executed")
     .reduce(
       (sum, row) =>
@@ -2568,6 +2604,27 @@ export async function syncSourcePaymentTarget(
         (row.direction === "revenue" ? money(row.amount) : -money(row.amount)),
       0,
     );
+  // A manual reversal from the cash box is written under its own event ("reversal"), so the rows
+  // above miss it. Count every executed reversal chained to them, or the next edit of the record
+  // books the same refund again (service order 52 lost 150,000 this way, 2026-09-03 and 2026-11-25).
+  if (rows.some((row) => row.approvalStatus === "executed")) {
+    const chained = await connection.execute(sql`
+      WITH RECURSIVE chain AS (
+        SELECT id FROM financial_transactions
+        WHERE source_type = ${input.sourceType} AND source_id = ${sourceId} AND source_event = ${sourceEvent}
+        UNION
+        SELECT f.id FROM financial_transactions f JOIN chain c ON f.reversed_transaction_id = c.id
+      )
+      SELECT f.direction, f.amount::text AS amount
+      FROM financial_transactions f JOIN chain ON chain.id = f.id
+      WHERE f.approval_status = 'executed'
+        AND NOT (f.source_type = ${input.sourceType} AND f.source_id = ${sourceId}
+          AND f.source_event IS NOT DISTINCT FROM ${sourceEvent})
+    `);
+    for (const row of (chained.rows ?? []) as Array<{ direction?: string; amount?: string }>)
+      executedSigned += row.direction === "revenue" ? money(row.amount) : -money(row.amount);
+    executedSigned = money(executedSigned);
+  }
   const desiredSigned =
     money(Math.max(0, input.targetAmount)) *
     (input.normalDirection === "revenue" ? 1 : -1);
