@@ -200,7 +200,7 @@ export async function addEmployeeSalaryAdjustment(runId: number, lineId: number,
   return db.transaction(async (tx) => {
     const line = await salaryContext(runId, lineId, true, tx); if (!line) throw new Error("سجل الراتب غير موجود");
     if (num(line.amount_paid) > 0 && data.includeIn === "current") throw new Error("لا يمكن تعديل راتب مصروف مباشرة؛ استخدم تصحيح الراتب أو أضف التعديل للشهر التالي");
-    if (data.includeIn === "current" && !["draft", "calculated", "under_review", "pending_manager_approval", "rejected", "approved"].includes(String(line.run_status))) throw new Error("حالة الراتب لا تسمح بالتعديل");
+    if (data.includeIn === "current" && !["draft", "calculated", "under_review", "pending_approval", "pending_manager_approval", "rejected", "approved"].includes(String(line.run_status))) throw new Error("حالة الراتب لا تسمح بالتعديل");
     if (data.includeIn === "next" && ["cancelled", "reversed"].includes(String(line.run_status))) throw new Error("لا يمكن جدولة تعديل من راتب ملغي أو معكوس");
     const before = salaryNumbers(line); const status = data.includeIn === "next" ? "scheduled" : "applied";
     if (data.includeIn === "current") {
@@ -242,7 +242,7 @@ export async function addEmployeeSalaryMovement(runId: number, lineId: number, i
     if (data.movementType !== "base_salary_adjustment" && !affectsCurrentLine) {
       throw new Error("المكافأة أو الاستقطاع يضافان إلى سجل الشهر المحدد؛ اختر سجل الراتب للشهر المقصود");
     }
-    if (affectsCurrentLine && !["draft", "calculated", "under_review", "pending_manager_approval", "rejected", "reopened", "approved", "ready_to_pay"].includes(String(line.run_status))) {
+    if (affectsCurrentLine && !["draft", "calculated", "under_review", "pending_approval", "pending_manager_approval", "rejected", "reopened", "approved", "ready_to_pay"].includes(String(line.run_status))) {
       throw new Error("حالة الراتب لا تسمح بإضافة حركة حالياً");
     }
 

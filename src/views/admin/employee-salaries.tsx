@@ -169,9 +169,11 @@ const n = (value: unknown) => {
 const esc = (value: unknown) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char] || char);
 function downloadBlob(blob: Blob, filename: string) { const url = URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = filename; document.body.appendChild(link); link.click(); link.remove(); URL.revokeObjectURL(url); }
 
+/** Payroll "waiting for the manager": stored as pending_approval; the old spelling is read the same. */
+const isPendingApproval = (status: unknown) => status === "pending_approval" || status === "pending_manager_approval";
 const payrollLabels: Record<string, string> = {
   draft: "مسودة", calculated: "محسوب", under_review: "قيد المراجعة",
-  pending_manager_approval: "بانتظار اعتماد المدير", approved: "معتمد", ready_to_pay: "جاهز للصرف",
+  pending_approval: "بانتظار اعتماد المدير", pending_manager_approval: "بانتظار اعتماد المدير", approved: "معتمد", ready_to_pay: "جاهز للصرف",
   processing: "قيد الصرف", paid: "مدفوع", partially_paid: "مدفوع جزئياً",
   rejected: "مرفوض", reopened: "أعيد فتحه", cancelled: "ملغي", reversed: "معكوس", closed: "مقفل",
 };
@@ -184,7 +186,7 @@ const paymentLabels: Record<string, string> = { unpaid: "غير مدفوع", par
 function statusTone(status: string) {
   if (["paid", "approved"].includes(status)) return "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/20";
   if (["rejected", "cancelled", "reversed"].includes(status)) return "bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-500/20";
-  if (["pending_manager_approval", "ready_to_pay", "processing", "partially_paid"].includes(status)) return "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/20";
+  if (["pending_approval", "pending_manager_approval", "ready_to_pay", "processing", "partially_paid"].includes(status)) return "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/20";
   return "bg-muted text-muted-foreground";
 }
 
@@ -533,10 +535,10 @@ function EmployeeSalariesPageInner() {
 
   const canEdit = (row: SalaryRow) => ["draft", "calculated", "under_review", "reopened", "rejected"].includes(row.payrollStatus) && !row.financial_transaction_id && n(row.amountPaid) === 0;
   const canAdjust = (row: SalaryRow) => !["cancelled", "reversed"].includes(row.payrollStatus);
-  const canDelete = (row: SalaryRow) => ["draft", "calculated", "under_review", "pending_manager_approval", "rejected", "reopened"].includes(row.payrollStatus) && !row.financial_transaction_id && n(row.amountPaid) === 0;
+  const canDelete = (row: SalaryRow) => ["draft", "calculated", "under_review", "pending_approval", "pending_manager_approval", "rejected", "reopened"].includes(row.payrollStatus) && !row.financial_transaction_id && n(row.amountPaid) === 0;
   const metrics = [
     ["إجمالي الرواتب", totals.net, WalletCards, "text-primary"], ["المدفوع", totals.paid, CheckCircle2, "text-emerald-600"],
-    ["المتبقي", totals.remaining, Banknote, "text-amber-600"], ["بانتظار الموافقة", filtered.filter((r) => r.payrollStatus === "pending_manager_approval").length, FileClock, "text-sky-600"],
+    ["المتبقي", totals.remaining, Banknote, "text-amber-600"], ["بانتظار الموافقة", filtered.filter((r) => isPendingApproval(r.payrollStatus)).length, FileClock, "text-sky-600"],
     ["الرواتب القديمة", filtered.filter((r) => r.origin === "historical").length, ShieldAlert, "text-rose-600"], ["الرواتب الجديدة", filtered.filter((r) => r.origin === "new").length, PlusCircle, "text-violet-600"],
   ] as const;
 
@@ -587,7 +589,7 @@ function EmployeeSalariesPageInner() {
                   <DropdownMenuItem onClick={() => printSalary(row)}><Printer />طباعة القسيمة</DropdownMenuItem>
                   {(me?.role === "admin" || me?.role === "manager") && submittableStatuses.includes(row.payrollStatus) && <DropdownMenuItem disabled={approveDirect.isPending} onClick={() => approveDirect.mutate(row)}><CheckCircle2 />اعتماد الراتب (مباشر)</DropdownMenuItem>}
                   {submittableStatuses.includes(row.payrollStatus) && <DropdownMenuItem disabled={runAction.isPending} onClick={() => runAction.mutate({ row, action: "submit" })}><FileClock />إرسال لاعتماد المدير</DropdownMenuItem>}
-                  {row.payrollStatus === "pending_manager_approval" && <DropdownMenuItem disabled={runAction.isPending} onClick={() => runAction.mutate({ row, action: "approve" })}><CheckCircle2 />اعتماد الدورة دون صرف</DropdownMenuItem>}
+                  {isPendingApproval(row.payrollStatus) && <DropdownMenuItem disabled={runAction.isPending} onClick={() => runAction.mutate({ row, action: "approve" })}><CheckCircle2 />اعتماد الدورة دون صرف</DropdownMenuItem>}
                   {row.legacyIssues.some((issue) => issue.includes("غير مربوط ماليًا")) && <DropdownMenuItem onClick={() => setReconcileRow(row)}><Link2 />مطابقة راتب قديم مع حركة</DropdownMenuItem>}
                   {n(row.amountPaid) > 0 && <DropdownMenuItem onClick={() => setCorrectionRow(row)}><Wrench />تصحيح راتب مصروف</DropdownMenuItem>}
                   {n(row.amountPaid) > 0 && !["reversed", "cancelled"].includes(row.payrollStatus) && (me?.role === "admin" || hasPerm(me ?? null, "employee_salaries_reverse")) && <DropdownMenuItem onClick={() => setReverseRow(row)} className="text-destructive focus:text-destructive"><Undo2 />عكس الصرف (الدورة كاملة)</DropdownMenuItem>}

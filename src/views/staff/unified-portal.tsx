@@ -66,7 +66,7 @@ function printEscape(value: unknown) {
 
 function payrollStatusLabel(line: Payroll) {
   if (line.paidAt) return "مدفوع";
-  return ({ approved: "بانتظار الصرف", pending_manager_approval: "بانتظار الاعتماد", partially_paid: "مدفوع جزئياً", paid: "مدفوع", draft: "مسودة" } as Record<string, string>)[line.status ?? ""] ?? "مسودة";
+  return ({ approved: "بانتظار الصرف", pending_approval: "بانتظار الاعتماد", pending_manager_approval: "بانتظار الاعتماد", partially_paid: "مدفوع جزئياً", paid: "مدفوع", draft: "مسودة" } as Record<string, string>)[line.status ?? ""] ?? "مسودة";
 }
 
 function openStaffSalarySlip(line: Payroll, employeeName: string, employeeId: number | string, department?: string | null) {

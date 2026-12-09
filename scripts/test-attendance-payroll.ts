@@ -85,7 +85,7 @@ const invalidOrder = calculate([record("2026-08-23T14:00:00Z", "2026-08-23T06:00
 assert.equal(invalidOrder.invalidTimeOrder, 1, "invalid time order detected");
 
 assert.equal(canTransitionPayroll("calculated", "under_review"), true, "payroll enters manager review");
-assert.equal(canTransitionPayroll("pending_manager_approval", "approved"), true, "manager can approve");
+assert.equal(canTransitionPayroll("pending_approval", "approved"), true, "manager can approve");
 assert.equal(canTransitionPayroll("approved", "ready_to_pay"), true, "approval and payment remain separate");
 assert.equal(canEditPayroll("approved"), false, "approved payroll protected from recalculation");
 assert.equal(canEditPayroll("paid"), false, "paid payroll protected from recalculation");

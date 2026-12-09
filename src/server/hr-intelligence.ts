@@ -629,7 +629,7 @@ export async function deleteDraftPayrollLine(runId: number, lineId: number, inpu
   const oldValues = await db.transaction(async (tx) => {
     const run = rows<any>(await tx.execute(sql`select * from payroll_runs where id=${runId} and deleted_at is null for update`))[0];
     if (!run) throw new Error("دورة الرواتب غير موجودة");
-    if (!["draft", "calculated", "under_review", "pending_manager_approval", "rejected", "reopened"].includes(String(run.status)) || run.locked_at) throw new Error("لا يمكن حذف راتب معتمد أو محمي أو مصروف؛ استخدم الإلغاء أو العكس");
+    if (!["draft", "calculated", "under_review", "pending_approval", "pending_manager_approval", "rejected", "reopened"].includes(String(run.status)) || run.locked_at) throw new Error("لا يمكن حذف راتب معتمد أو محمي أو مصروف؛ استخدم الإلغاء أو العكس");
     const current = rows<any>(await tx.execute(sql`select * from payroll_lines where id=${lineId} and payroll_run_id=${runId} for update`))[0];
     if (!current) throw new Error("سجل راتب الموظف غير موجود");
     if (current.financial_transaction_id || num(current.amount_paid) > 0) throw new Error("توجد حركة مالية مرتبطة بهذا السجل؛ لا يمكن حذفه");
@@ -784,7 +784,7 @@ export async function createManualSalaryRecord(input: unknown, actor: HrActor) {
 
 export async function submitPayrollForApproval(id: number, actor: HrActor) {
   await ensureHrTables();
-  const saved = rows<any>(await db.execute(sql`update payroll_runs set status='pending_manager_approval',locked_at=null,locked_by=null,updated_at=now() where id=${id} and status in ('draft','calculated','under_review','reopened','rejected') and deleted_at is null returning *`));
+  const saved = rows<any>(await db.execute(sql`update payroll_runs set status='pending_approval',locked_at=null,locked_by=null,updated_at=now() where id=${id} and status in ('draft','calculated','under_review','reopened','rejected') and deleted_at is null returning *`));
   if (!saved.length) throw new Error("يمكن إرسال دورة قابلة للمراجعة فقط لاعتماد المدير");
   return getPayrollRun(id);
 }
@@ -798,7 +798,7 @@ export async function reviewPayrollRun(id: number, actor: HrActor) {
 
 export async function rejectPayrollRun(id: number, actor: HrActor, input: unknown) {
   await ensureHrTables(); const reason = reasonSchema.parse(input).reason;
-  const saved = rows<any>(await db.execute(sql`update payroll_runs set status='rejected',cancel_reason=${reason},updated_at=now() where id=${id} and status='pending_manager_approval' and deleted_at is null returning *`));
+  const saved = rows<any>(await db.execute(sql`update payroll_runs set status='rejected',cancel_reason=${reason},updated_at=now() where id=${id} and status in ('pending_approval','pending_manager_approval') and deleted_at is null returning *`));
   if (!saved.length) throw new Error("يمكن رفض دورة بانتظار اعتماد المدير فقط");
   return getPayrollRun(id);
 }
@@ -837,7 +837,7 @@ export async function approvePayrollRun(id: number, actor: HrActor) {
   const run = await getPayrollRun(id);
   if (!run) throw new Error("دورة الرواتب غير موجودة");
   if (run.status === "paid") return run;
-  if (run.status !== "pending_manager_approval") throw new Error("يجب إرسال دورة الرواتب لاعتماد المدير أولاً");
+  if (run.status !== "pending_approval" && run.status !== "pending_manager_approval") throw new Error("يجب إرسال دورة الرواتب لاعتماد المدير أولاً");
   await db.execute(sql`update payroll_runs set status='approved',approved_by=${actor.id},approved_by_name=${actor.name},approved_at=now(),updated_at=now() where id=${id}`);
   // Approval and payment are intentionally separate. Only payPayrollRun may touch cash.
   return getPayrollRun(id);
@@ -858,7 +858,7 @@ export async function markPayrollReadyToPay(id: number, actor: HrActor) {
 export async function lockPayrollRun(id: number, actor: HrActor, input: unknown) {
   const data = reasonSchema.parse(input);
   await ensureHrTables();
-  const saved = rows<any>(await db.execute(sql`update payroll_runs set locked_at=now(),locked_by=${actor.id},notes=concat_ws(E'\\n',notes,${`قفل الدورة: ${data.reason}`}::text),updated_at=now() where id=${id} and status in ('draft','calculated','under_review','pending_manager_approval','approved','ready_to_pay') and locked_at is null and deleted_at is null returning id`));
+  const saved = rows<any>(await db.execute(sql`update payroll_runs set locked_at=now(),locked_by=${actor.id},notes=concat_ws(E'\\n',notes,${`قفل الدورة: ${data.reason}`}::text),updated_at=now() where id=${id} and status in ('draft','calculated','under_review','pending_approval','pending_manager_approval','approved','ready_to_pay') and locked_at is null and deleted_at is null returning id`));
   if (!saved.length) throw new Error("لا يمكن قفل هذه الدورة في حالتها الحالية");
   return getPayrollRun(id);
 }
