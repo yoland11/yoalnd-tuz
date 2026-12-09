@@ -36,7 +36,10 @@ export const FONT_OPTIONS: { value: string; label: string }[] = [
 
 export function fontStack(name: string): string {
   const safe = String(name || "Cairo").replace(/["';{}<>]/g, "").trim() || "Cairo";
-  return `'${safe}', 'Cairo', system-ui, sans-serif`;
+  // Cairo is bundled with the app (next/font/local → --font-cairo); naming only 'Cairo' here made every
+  // screen depend on Google Fonts and fall back to the system font whenever the internet was down.
+  if (safe === "Cairo") return "var(--font-cairo), 'Cairo', system-ui, sans-serif";
+  return `'${safe}', var(--font-cairo), 'Cairo', system-ui, sans-serif`;
 }
 
 export function normalizeFontName(value: unknown, fallback: string): string {
@@ -51,9 +54,12 @@ export function normalizeFontPx(value: unknown, fallback: number): number {
   return Math.min(20, Math.max(13, n));
 }
 
-/** Build a Google Fonts stylesheet URL that loads the chosen heading + body fonts. */
+/**
+ * Build a Google Fonts stylesheet URL for chosen heading/body fonts that are NOT bundled with the app.
+ * Cairo ships locally, so the default appearance makes no internet request at all ("" = nothing to load).
+ */
 export function googleFontsHref(headingFont?: string, bodyFont?: string): string {
-  const fams = Array.from(new Set([headingFont, bodyFont].map((f) => String(f || "").trim()).filter(Boolean)));
+  const fams = Array.from(new Set([headingFont, bodyFont].map((f) => String(f || "").trim()).filter((f) => f && f !== "Cairo")));
   if (fams.length === 0) return "";
   const q = fams.map((f) => `family=${encodeURIComponent(f).replace(/%20/g, "+")}:wght@400;500;600;700`).join("&");
   return `https://fonts.googleapis.com/css2?${q}&display=swap`;

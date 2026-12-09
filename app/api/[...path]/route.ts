@@ -1,4 +1,4 @@
-import type { NextRequest } from "next/server";
+import { NextRequest } from "next/server";
 import { createApiErrorPayload, makeRequestId } from "@/server/write-safety";
 
 export const runtime = "nodejs";
@@ -7,6 +7,48 @@ export const dynamic = "force-dynamic";
 type Context = {
   params: Promise<{ path?: string[] }>;
 };
+
+/**
+ * On the shop's local server, GET responses swap archived cloud links for short-lived signed local links.
+ * A form that saves a loaded record whole sends those links back, so they are turned into the original
+ * archived links before any handler stores them. Without the archive (or without such links) the request
+ * is passed on untouched.
+ */
+async function restoreArchivedLinks(req: NextRequest): Promise<NextRequest | Response> {
+  if (!["POST", "PUT", "PATCH"].includes(req.method) || process.env.AJN_RUNTIME_MODE !== "local" ||
+      process.env.AJN_HISTORICAL_ARCHIVE_ENABLED !== "true" ||
+      !req.headers.get("content-type")?.toLowerCase().includes("application/json")) return req;
+  const text = await req.clone().text();
+  if (!text.includes("/api/local-files/") || !text.includes("signature=")) return req;
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return req;
+  }
+  try {
+    const [{ getAjnRuntimeConfig }, { readHistoricalArchiveIndex, restoreHistoricalMediaLinks }] = await Promise.all([
+      import("@/server/local-runtime"),
+      import("@/server/storage/historical-media"),
+    ]);
+    const runtime = getAjnRuntimeConfig();
+    if (runtime.mode !== "local") return req;
+    const { value, restored } = restoreHistoricalMediaLinks(data, await readHistoricalArchiveIndex(runtime.storageRoot));
+    if (!restored) return req;
+    const headers = new Headers(req.headers);
+    headers.delete("content-length");
+    return new NextRequest(req.url, { method: req.method, headers, body: JSON.stringify(value) });
+  } catch (cause) {
+    const requestId = makeRequestId(req.headers.get("x-request-id"));
+    console.warn("AJN local historical archive link restore failed", {
+      requestId, method: req.method, errorType: cause instanceof Error ? cause.name : typeof cause,
+    });
+    return Response.json(createApiErrorPayload({
+      code: "STALE_DATA", status: 503, requestId,
+      message: "تعذّر فتح أرشيف المرفقات المحلي، فلم يُحفظ التعديل. أعد المحاولة.",
+    }), { status: 503, headers: { "cache-control": "no-store", "x-request-id": requestId } });
+  }
+}
 
 async function dispatch(req: NextRequest, context: Context) {
   const mode = process.env.AJN_ONLINE_MODE?.trim();
@@ -25,6 +67,9 @@ async function dispatch(req: NextRequest, context: Context) {
     import("@/server/api"),
     import("@/server/desktop-idempotency"),
   ]);
+  const restored = await restoreArchivedLinks(req);
+  if (restored instanceof Response) return restored;
+  req = restored;
   const response = await withDesktopIdempotency(req, path, () => handleApi(req, path));
   if (req.method !== "GET" || process.env.AJN_RUNTIME_MODE !== "local" ||
       process.env.AJN_HISTORICAL_ARCHIVE_ENABLED !== "true" ||

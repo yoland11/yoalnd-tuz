@@ -1,10 +1,12 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { signedLocalStorageHttpPath } from "./local-file-serving";
+import { parseLocalStorageHttpToken, signedLocalStorageHttpPath } from "./local-file-serving";
 import { parseLocalRef } from "./path-safety";
 
 const PROJECT = "lmchfjycehhwdqnprhxn";
 const SOURCE = `https://${PROJECT}.supabase.co/storage/v1/object/public/ajn-assets/`;
+/** Public URL prefix of the retired cloud bucket whose files now live in the local archive. */
+export const HISTORICAL_SUPABASE_PUBLIC_PREFIX = SOURCE;
 const PUBLIC_FOLDERS = new Set(["products", "product", "gallery", "categories", "koshas", "catering"]);
 const PUBLIC_TYPES = /\.(?:webp|jpe?g|png|gif|mp4|webm)$/i;
 const INDEX_FILE = "historical-archive-index.json";
@@ -39,6 +41,19 @@ export async function readHistoricalArchiveIndex(storageRoot: string): Promise<R
   return value;
 }
 
+/**
+ * Files every visitor already sees: the public catalogue folders, the website gallery (older uploads
+ * there were stored as .bin), the graduation gallery images and the site logo. Everything else in the
+ * archive stays private and needs a staff session.
+ */
+function isPublicArchiveMedia(segments: string[]): boolean {
+  const file = segments.at(-1) ?? "";
+  if (PUBLIC_FOLDERS.has(segments[0]) && PUBLIC_TYPES.test(file)) return true;
+  if (segments[0] === "gallery" && (PUBLIC_TYPES.test(file) || /\.bin$/i.test(file))) return true;
+  if (segments[0] === "graduation" && segments[1] === "gallery" && PUBLIC_TYPES.test(file)) return true;
+  return segments[0] === "settings" && segments[1] === "logo" && PUBLIC_TYPES.test(file);
+}
+
 function archiveTarget(value: string, archive: ReadonlyMap<string, string>): ArchiveTarget | undefined {
   if (!value.startsWith(SOURCE) || value.includes("?") || value.includes("#")) return undefined;
   let segments: string[];
@@ -49,7 +64,7 @@ function archiveTarget(value: string, archive: ReadonlyMap<string, string>): Arc
   }
   if (segments.some((segment) => !segment || segment === "." || segment === ".." || /[\/\\\u0000-\u001f]/.test(segment))) return undefined;
   const ref = archive.get(`ajn-assets/${segments.join("/")}`);
-  return ref ? { ref, publicMedia: PUBLIC_FOLDERS.has(segments[0]) && PUBLIC_TYPES.test(segments.at(-1) ?? "") } : undefined;
+  return ref ? { ref, publicMedia: isPublicArchiveMedia(segments) } : undefined;
 }
 
 /**
@@ -96,4 +111,55 @@ export async function rewriteHistoricalMediaResponse(
   for (const name of ["content-length", "content-encoding", "etag", "last-modified"]) headers.delete(name);
   const output = JSON.stringify(data, (_key, value: unknown) => typeof value === "string" ? substitutions.get(value) ?? value : value);
   return new Response(output, { status: response.status, statusText: response.statusText, headers });
+}
+
+const ROUTE_PREFIX = "/api/local-files/";
+const refsToKeys = new WeakMap<ReadonlyMap<string, string>, ReadonlyMap<string, string>>();
+
+/** The archive ref a signed local link points at, or undefined for anything else. */
+function signedArchiveRef(value: string): string | undefined {
+  if (!value.includes(ROUTE_PREFIX) || !value.includes("signature=")) return undefined;
+  let url: URL;
+  try {
+    url = new URL(value, "http://ajn.invalid");
+  } catch {
+    return undefined;
+  }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || !url.pathname.startsWith(ROUTE_PREFIX) ||
+      !url.searchParams.has("signature") || !url.searchParams.has("expires")) return undefined;
+  try {
+    return parseLocalStorageHttpToken(url.pathname.slice(ROUTE_PREFIX.length));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The inverse of rewriteHistoricalMediaResponse for request bodies. Forms that load a record and save
+ * it whole send the short-lived signed archive links back; storing them would break the picture
+ * 20 minutes later. Each exact string that is a signed link to an archived object becomes its original
+ * archived link again, which every later read resolves to the local copy. Other values are untouched.
+ */
+export function restoreHistoricalMediaLinks(input: unknown, archive: ReadonlyMap<string, string>): { value: unknown; restored: number } {
+  let byRef = refsToKeys.get(archive);
+  if (!byRef) {
+    byRef = new Map([...archive].map(([key, ref]) => [ref, key] as const));
+    refsToKeys.set(archive, byRef);
+  }
+  const keys = byRef;
+  let restored = 0;
+  const visit = (value: unknown): unknown => {
+    if (typeof value === "string") {
+      const ref = signedArchiveRef(value);
+      const key = ref ? keys.get(ref) : undefined;
+      if (!key) return value;
+      restored += 1;
+      return SOURCE + key.slice("ajn-assets/".length).split("/").map(encodeURIComponent).join("/");
+    }
+    if (Array.isArray(value)) return value.map(visit);
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, visit(item)]));
+    return value;
+  };
+  const value = visit(input);
+  return { value, restored };
 }

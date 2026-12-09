@@ -69,7 +69,7 @@ export default function AssetReportsPage() {
   });
   const { data: custodyResp, isLoading: lc } = useQuery<{ data: CustodyRow[] }>({
     queryKey: ["admin", "gate-custody-report"],
-    queryFn: () => adminFetch("/admin/custody"),
+    queryFn: () => adminFetch("/admin/enterprise/custody"),
     staleTime: 30_000,
   });
   const { data: staff = [] } = useQuery<StaffRow[]>({

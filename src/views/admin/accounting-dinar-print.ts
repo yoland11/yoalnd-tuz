@@ -1,4 +1,5 @@
 import { esc } from "@/components/booking-thermal-receipt";
+import { localCairoFontFace } from "@/lib/local-fonts";
 import type { AccountingBooks } from "@/server/accounting-books";
 
 type Overview = NonNullable<AccountingBooks["overview"]>;
@@ -114,7 +115,7 @@ export function buildAccountingSummaryHtml(input: AccountingSummaryPrintInput) {
   const printedAt = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Baghdad", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date()).replace(",", "");
 
   return `<!doctype html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ملخص الحسابات — ${esc(period)}</title><style>
-    @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap');
+    ${localCairoFontFace()}
     @page { size: A4 portrait; margin: 12mm; }
     * { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     html, body { margin: 0; background: #fff; color: #1d2726; direction: rtl; font-family: Cairo, Tahoma, Arial, sans-serif; font-size: 11.5px; }

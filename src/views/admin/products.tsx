@@ -1993,7 +1993,7 @@ function WholesalePricesTab({ productId }: { productId: number }) {
   const [busy, setBusy] = useState(false);
   const { data: customerRows, error: wholesaleCustomersError } = useQuery<Array<{ id: number; name: string; businessName?: string | null; customerType?: string }>>({
     queryKey: ["admin", "wholesale-customers-for-product-price"],
-    queryFn: () => adminFetch("/customers?limit=500"),
+    queryFn: () => adminFetch("/admin/customers?limit=500"),
     select: (customers) => customers.filter((customer) => customer.customerType === "wholesale"),
   });
   const wholesaleCustomers = customerRows?.filter((customer) => customer.customerType === "wholesale") ?? [];

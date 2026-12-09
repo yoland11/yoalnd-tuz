@@ -420,7 +420,7 @@ export default function SettingsPage() {
 
         {/* Typography — fonts + base size, controlled from the panel */}
         <div className="border-t border-border/20 pt-4 space-y-3">
-          <link rel="stylesheet" href={googleFontsHref(headingFont, bodyFont)} />
+          {googleFontsHref(headingFont, bodyFont) ? <link rel="stylesheet" href={googleFontsHref(headingFont, bodyFont)} /> : null}
           <p className="text-xs text-muted-foreground">الخطوط وحجم النص</p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="block space-y-1">

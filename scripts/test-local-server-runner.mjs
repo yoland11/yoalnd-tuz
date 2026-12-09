@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import nextConfig from "../next.config.mjs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
 import {
   createRunnerConfig,
+  dailySweepDue,
   restartDelayMs,
+  runDailySweep,
   runnerStatus,
 } from "../local-server/runner/ajn-service-runner.mjs";
 
@@ -65,4 +69,42 @@ assert.deepEqual(
   },
 );
 
-console.log("PASS standalone local server runner is loopback-only and restart-safe");
+// Daily sweep (what the cloud cron did): about once a day, catch up after a night off, retry a failure hourly.
+const hour = 60 * 60 * 1000;
+const t0 = Date.parse("2026-12-09T09:00:00.000Z");
+assert.equal(dailySweepDue({}, t0), true, "never run → due");
+assert.equal(dailySweepDue({ lastSuccessAt: new Date(t0 - 3 * hour).toISOString() }, t0), false, "ran 3 hours ago → not due");
+assert.equal(dailySweepDue({ lastSuccessAt: new Date(t0 - 23 * hour).toISOString() }, t0), true, "ran yesterday → due");
+assert.equal(dailySweepDue({ lastSuccessAt: new Date(t0 - 30 * hour).toISOString(), lastAttemptAt: new Date(t0 - 0.5 * hour).toISOString() }, t0), false, "failed 30 minutes ago → wait for the hourly retry");
+assert.equal(dailySweepDue({ lastSuccessAt: new Date(t0 - 30 * hour).toISOString(), lastAttemptAt: new Date(t0 - 2 * hour).toISOString() }, t0), true, "failed 2 hours ago → retry");
+
+const logRoot = await mkdtemp(path.join(os.tmpdir(), "ajn-sweep-"));
+const lines = [];
+const log = { write: (line) => lines.push(JSON.parse(line)) };
+const sweepConfig = { host: "127.0.0.1", port: 3000, logRoot };
+const calls = [];
+const fakeFetch = (status) => async (url, init = {}) => {
+  calls.push({ url, auth: init.headers?.authorization ?? null });
+  if (url.endsWith("/api/healthz")) return new Response("ok", { status: 200 });
+  return new Response(JSON.stringify({ ok: status === 200 }), { status });
+};
+try {
+  assert.equal(await runDailySweep({ config: sweepConfig, secret: "s3cret", log, fetchImpl: fakeFetch(200), now: () => t0 }), "completed");
+  assert.deepEqual(calls.map((call) => call.url), ["http://127.0.0.1:3000/api/healthz", "http://127.0.0.1:3000/api/cron/smart-notifications"]);
+  assert.equal(calls[1].auth, "Bearer s3cret", "the sweep authenticates like the cloud cron");
+  const saved = JSON.parse(await readFile(path.join(logRoot, "daily-sweep-last-run.json"), "utf8"));
+  assert.equal(saved.lastSuccessAt, new Date(t0).toISOString());
+  assert.ok(!JSON.stringify(saved).includes("s3cret") && !lines.some((line) => line.message.includes("s3cret")), "the secret is never written");
+  assert.equal(await runDailySweep({ config: sweepConfig, secret: "s3cret", log, fetchImpl: fakeFetch(200), now: () => t0 + hour }), "not-due");
+  assert.equal(await runDailySweep({ config: sweepConfig, secret: "s3cret", log, fetchImpl: fakeFetch(500), now: () => t0 + 23 * hour }), "failed");
+  assert.equal(lines.at(-1).level, "error", "a failed sweep is logged as an error, not hidden");
+  const failed = JSON.parse(await readFile(path.join(logRoot, "daily-sweep-last-run.json"), "utf8"));
+  assert.equal(failed.lastSuccessAt, new Date(t0).toISOString(), "a failure keeps the last success");
+  assert.equal(failed.last.httpStatus, 500);
+  const notReady = async (url) => { if (url.endsWith("/api/healthz")) throw new Error("ECONNREFUSED"); throw new Error("must not sweep"); };
+  assert.equal(await runDailySweep({ config: sweepConfig, secret: "s3cret", log, fetchImpl: notReady, now: () => t0 + 26 * hour }), "server-not-ready");
+} finally {
+  await rm(logRoot, { recursive: true, force: true });
+}
+
+console.log("PASS standalone local server runner is loopback-only, restart-safe and runs the daily sweep");

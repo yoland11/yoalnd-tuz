@@ -146,7 +146,7 @@ export default function AssetGatePage() {
   // Active custody records (to detect already-checked-out + to return by asset).
   const { data: custodyResp, refetch: refetchCustody } = useQuery<{ data: CustodyRow[] }>({
     queryKey: ["admin", "gate-custody"],
-    queryFn: () => adminFetch("/admin/custody"),
+    queryFn: () => adminFetch("/admin/enterprise/custody"),
     enabled: Boolean(booking?.id),
     staleTime: 15_000,
   });
@@ -298,7 +298,7 @@ export default function AssetGatePage() {
     setBusy(true);
     try {
       const staffName = staff.find((s) => String(s.id) === employeeId);
-      await adminFetch("/admin/custody", {
+      await adminFetch("/admin/enterprise/custody", {
         method: "POST",
         body: JSON.stringify({
           productId: pending.productId,
@@ -351,7 +351,7 @@ export default function AssetGatePage() {
           }),
         });
         const c = activeCustodyFor(pending.productId);
-        if (c) await adminFetch(`/admin/custody/${c.id}`, { method: "PATCH", body: JSON.stringify({}) });
+        if (c) await adminFetch(`/admin/enterprise/custody/${c.id}`, { method: "PATCH", body: JSON.stringify({}) });
         setProcessed((p) => ({ ...p, [pending.productId]: "return" }));
         showFlash("ok", `تم استلام ${pending.name} وإرساله للصيانة`);
       } else if (problem === "lost") {
@@ -369,7 +369,7 @@ export default function AssetGatePage() {
       } else {
         // No problem → return to warehouse (status Available + passport reset).
         const c = activeCustodyFor(pending.productId);
-        if (c) await adminFetch(`/admin/custody/${c.id}`, { method: "PATCH", body: JSON.stringify({}) });
+        if (c) await adminFetch(`/admin/enterprise/custody/${c.id}`, { method: "PATCH", body: JSON.stringify({}) });
         setProcessed((p) => ({ ...p, [pending.productId]: "return" }));
         showFlash("ok", `تم استلام ${pending.name}`);
       }

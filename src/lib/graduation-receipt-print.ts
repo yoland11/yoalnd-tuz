@@ -10,6 +10,7 @@
  * QR code and barcode are ready.
  */
 import JsBarcode from "jsbarcode";
+import { localCairoFontFace } from "@/lib/local-fonts";
 import QRCode from "qrcode";
 import { formatCurrency } from "@/lib/money";
 import { brandedReceiptBody, buildBrandedReceiptHtml, type BrandedReceiptDoc, type BrandedReceiptSize, type ReceiptFact } from "@/lib/branded-receipt";
@@ -267,8 +268,7 @@ function writeDocument(popup: Window, title: string, format: ReceiptFormat, body
   const tailorThermal = tailorSheet && format === "80mm";
   popup.document.open();
   popup.document.write(`<!doctype html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><title>${escapeReceipt(title)}</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;700;800&display=swap" rel="stylesheet">
-    <style>${css(format)}${tailorThermal ? tailorThermalRules() : ""}</style>
+    <style>${localCairoFontFace()}${css(format)}${tailorThermal ? tailorThermalRules() : ""}</style>
     </head><body><main class="doc${tailorThermal ? " tailor-thermal" : ""}">${body}</main>${printScript(tailorThermal)}</body></html>`);
   popup.document.close();
 }

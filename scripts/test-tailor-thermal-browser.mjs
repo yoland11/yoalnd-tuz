@@ -8,11 +8,16 @@ const require = createRequire(import.meta.url);
 if (!process.env.AJN_BROWSER_RUNTIME) throw new Error("Set AJN_BROWSER_RUNTIME to a Playwright-enabled package.json.");
 const { chromium } = createRequire(process.env.AJN_BROWSER_RUNTIME)("playwright");
 const module = { exports: {} };
+// The sheet embeds the Cairo font bundled with the app (no Google Fonts request on an offline shop server).
+const localFonts = { exports: {} };
+new Function("require", "module", "exports", ts.transpileModule(readFileSync("src/lib/local-fonts.ts", "utf8"), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText)(require, localFonts, localFonts.exports);
 const compiled = ts.transpileModule(readFileSync("src/lib/graduation-receipt-print.ts", "utf8"), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
 }).outputText;
 new Function("require", "module", "exports", "document", "XMLSerializer", compiled)(
-  (name) => name === "@/lib/money" ? { formatCurrency: String } : name === "jsbarcode" ? () => {} : name === "@/lib/branded-receipt" || name === "@/lib/receipt-brand" ? {} : require(name),
+  (name) => name === "@/lib/money" ? { formatCurrency: String } : name === "jsbarcode" ? () => {} : name === "@/lib/branded-receipt" || name === "@/lib/receipt-brand" ? {} : name === "@/lib/local-fonts" ? localFonts.exports : require(name),
   module, module.exports, { createElementNS: () => ({}) },
   class { serializeToString() { return '<svg xmlns="http://www.w3.org/2000/svg" width="230" height="34"><path d="M0 0h230v34H0z"/></svg>'; } },
 );

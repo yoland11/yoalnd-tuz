@@ -18,11 +18,11 @@ export default function WholesalePage() {
   const params = new URLSearchParams({ saleType: "wholesale", from, to, status: "active", limit: "100" });
   const { data, isLoading, error } = useQuery<Register>({
     queryKey: ["admin", "wholesale-sales", from, to],
-    queryFn: () => adminFetch(`/sales-invoices?${params.toString()}`),
+    queryFn: () => adminFetch(`/admin/sales-invoices?${params.toString()}`),
   });
   const { data: customers, isLoading: customersLoading, error: customersError } = useQuery<any[]>({
     queryKey: ["admin", "wholesale-customers-dashboard"],
-    queryFn: () => adminFetch("/customers?limit=500"),
+    queryFn: () => adminFetch("/admin/customers?limit=500"),
   });
   const wholesaleCustomers = customers?.filter((customer) => customer.customerType === "wholesale") ?? [];
   const summary = data?.summary;

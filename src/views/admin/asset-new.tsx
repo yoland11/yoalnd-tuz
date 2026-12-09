@@ -219,7 +219,7 @@ export default function AssetNewPage() {
 
   const { data: suppliers = [] } = useQuery<Supplier[]>({
     queryKey: ["admin", "suppliers"],
-    queryFn: () => adminFetch("/admin/purchases/suppliers"),
+    queryFn: () => adminFetch("/admin/suppliers"),
     staleTime: 5 * 60 * 1000,
   });
   const { data: warehouseData } = useQuery<{ warehouses: WarehouseRow[] }>({

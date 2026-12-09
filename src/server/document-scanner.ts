@@ -487,7 +487,7 @@ export async function listExpiringDocuments(withinDays = 90) {
       from scanned_documents
       where deleted_at is null
         and expiry_date is not null
-        and expiry_date <= CURRENT_DATE + ${withinDays}
+        and expiry_date <= CURRENT_DATE + ${Math.trunc(withinDays)}::int
       order by expiry_date asc
       limit 300
     `),

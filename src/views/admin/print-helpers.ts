@@ -1,4 +1,5 @@
 import { formatCurrency } from "@/lib/money";
+import { localCairoFontFace } from "@/lib/local-fonts";
 import { buildBrandedReceiptHtml, type BrandedReceiptDoc, type BrandedReceiptSize } from "@/lib/branded-receipt";
 import { currentReceiptBrand, type ReceiptBrand } from "@/lib/receipt-brand";
 import {
@@ -29,7 +30,7 @@ export function thermalBaseCss(size: ThermalPaperSize, fontSize?: string) {
     fontSize ?? (size === "58mm" ? "8px" : isNarrow ? "9px" : "12px");
 
   return `
-    @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap');
+    ${localCairoFontFace()}
     @page { size: ${pageWidth} auto; margin: ${margin}; }
     * {
       box-sizing: border-box;
@@ -126,7 +127,7 @@ export function thermalReceiptCss(size: "58mm" | "80mm") {
   const logoH = is58 ? 34 : 46;
 
   return `
-    @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@500;600;700;800;900&display=swap');
+    ${localCairoFontFace()}
     @page { size: ${size} auto; margin: 0; }
     * {
       box-sizing: border-box;
@@ -815,7 +816,7 @@ export function sheetReportCss(size: "a4" | "a5" = "a4") {
   const margin = size === "a5" ? "10mm" : "14mm";
   const base = size === "a5" ? "11px" : "12px";
   return `
-    @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap');
+    ${localCairoFontFace()}
     @page { size: ${page} portrait; margin: ${margin}; }
     * { box-sizing: border-box; }
     html, body { margin: 0; background: #fff; color: #000; direction: rtl; font-family: Cairo, Tahoma, Arial, sans-serif; font-size: ${base}; }
@@ -1527,7 +1528,8 @@ export function openCompanyLoanRepaymentReceiptPrintWindow(input: Omit<CompanyLo
 /** A4 portrait sheet containing two identical compact luxury invoices for cutting. */
 export function luxuryDuplicateInvoiceCss() {
   return `
-    @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap');
+    @import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700&display=swap');
+    ${localCairoFontFace()}
     @page { size: A4 portrait; margin: 0; }
     * { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     html, body { margin:0; padding:0; background:#fffdf9; direction:rtl; font-family:Cairo,Tahoma,Arial,sans-serif; color:#7a3e52; }
@@ -1559,7 +1561,8 @@ export function luxuryDuplicateInvoiceCss() {
  */
 export function luxuryWeddingInvoiceCss() {
   return `
-    @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap');
+    @import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700&display=swap');
+    ${localCairoFontFace()}
     @page { size: 216mm 303mm; margin: 0; }
     :root { --wi-ivory:#fffaf3; --wi-cream:#fff3e7; --wi-blush:#f8dfe3; --wi-rose:#b64b68; --wi-rose-dark:#733647; --wi-gold:#c6953f; --wi-gold-light:#e7c87d; --wi-ink:#4d3038; }
     * { box-sizing:border-box; -webkit-print-color-adjust:exact; print-color-adjust:exact; }

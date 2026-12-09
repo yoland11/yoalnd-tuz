@@ -1,11 +1,19 @@
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { mkdir, rename, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const MAX_LOG_BYTES = 10 * 1024 * 1024;
 const MAX_LOG_FILES = 5;
+// The cloud ran /api/cron/smart-notifications once a day. On the shop server the runner does it:
+// roughly every 22 hours, checked every 15 minutes, so a machine that was off at night catches up soon after it starts.
+const SWEEP_EVERY_MS = 22 * 60 * 60 * 1000;
+const SWEEP_RETRY_MS = 60 * 60 * 1000;
+const SWEEP_CHECK_MS = 15 * 60 * 1000;
+const SWEEP_FIRST_CHECK_MS = 2 * 60 * 1000;
+const SWEEP_TIMEOUT_MS = 10 * 60 * 1000;
 
 function value(env, key) {
   return String(env[key] ?? "").trim();
@@ -62,6 +70,64 @@ export function runnerStatus(input = {}) {
   };
 }
 
+/** Whether the daily sweep should run now, from its saved state (last success / last attempt). */
+export function dailySweepDue(state = {}, now = Date.now()) {
+  const success = Date.parse(state?.lastSuccessAt ?? "");
+  const attempt = Date.parse(state?.lastAttemptAt ?? "");
+  if (Number.isFinite(success) && now - success < SWEEP_EVERY_MS) return false;
+  const failedSinceSuccess = Number.isFinite(attempt) && (!Number.isFinite(success) || attempt > success);
+  if (failedSinceSuccess && now - attempt < SWEEP_RETRY_MS) return false;
+  return true;
+}
+
+async function readSweepState(filePath, log) {
+  try {
+    return JSON.parse(await readFile(filePath, "utf8"));
+  } catch (error) {
+    if (error?.code !== "ENOENT")
+      writeStructured(log, "error", `AJN daily sweep state unreadable, treating it as never run: ${error instanceof Error ? error.message : error}`);
+    return {};
+  }
+}
+
+export async function runDailySweep({ config, secret, log, fetchImpl = fetch, now = () => Date.now() }) {
+  const stateFile = path.win32.join(config.logRoot, "daily-sweep-last-run.json");
+  const state = await readSweepState(stateFile, log);
+  if (!dailySweepDue(state, now())) return "not-due";
+  const origin = `http://${config.host}:${config.port}`;
+  // Only sweep a server that is up; a server still starting is checked again on the next tick.
+  const healthy = await fetchImpl(`${origin}/api/healthz`, { signal: AbortSignal.timeout(10_000) })
+    .then((response) => response.ok)
+    .catch(() => false);
+  if (!healthy) return "server-not-ready";
+  const startedAt = new Date(now()).toISOString();
+  let httpStatus = null;
+  let result = null;
+  let failure = null;
+  try {
+    const response = await fetchImpl(`${origin}/api/cron/smart-notifications`, {
+      headers: { authorization: `Bearer ${secret}` },
+      signal: AbortSignal.timeout(SWEEP_TIMEOUT_MS),
+    });
+    httpStatus = response.status;
+    result = (await response.text()).slice(0, 4000);
+  } catch (error) {
+    failure = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  }
+  const ok = httpStatus === 200;
+  const next = {
+    lastSuccessAt: ok ? startedAt : state.lastSuccessAt ?? null,
+    lastAttemptAt: startedAt,
+    last: { startedAt, finishedAt: new Date(now()).toISOString(), ok, httpStatus, error: failure, result },
+  };
+  const temporary = `${stateFile}.${process.pid}.tmp`;
+  await writeFile(temporary, `${JSON.stringify(next, null, 2)}
+`, { encoding: "utf8", flag: "w" });
+  await rename(temporary, stateFile);
+  writeStructured(log, ok ? "info" : "error", `AJN daily sweep ${ok ? "completed" : "failed"} (HTTP ${httpStatus ?? "none"})${failure ? ` ${failure}` : ""}`);
+  return ok ? "completed" : "failed";
+}
+
 async function rotateLog(filePath) {
   const info = await stat(filePath).catch(() => null);
   if (!info || info.size < MAX_LOG_BYTES) return;
@@ -100,8 +166,25 @@ export async function runService(options = {}) {
   let restartCount = 0;
   let lastExit = null;
 
+  // The sweep authenticates like the cloud cron did. Without a configured CRON_SECRET the runner uses a
+  // random one for this process only: it is handed to the server it starts and never written anywhere.
+  const sweepEnabled = value(env, "AJN_DAILY_SWEEP") !== "off";
+  const sweepSecret = value(env, "CRON_SECRET") || randomBytes(32).toString("hex");
+  let sweeping = false;
+  const sweepTick = () => {
+    if (stopping || sweeping || !sweepEnabled) return;
+    sweeping = true;
+    runDailySweep({ config, secret: sweepSecret, log })
+      .catch((error) => writeStructured(log, "error", `AJN daily sweep could not run: ${error instanceof Error ? error.message : error}`))
+      .finally(() => { sweeping = false; });
+  };
+  const firstSweep = setTimeout(sweepTick, SWEEP_FIRST_CHECK_MS);
+  const sweepTimer = setInterval(sweepTick, SWEEP_CHECK_MS);
+
   const stop = async (signal = "SIGTERM") => {
     stopping = true;
+    clearTimeout(firstSweep);
+    clearInterval(sweepTimer);
     if (child && !child.killed) child.kill(signal);
     await writeStatus(config.statusFile, { restartCount, lastExit });
   };
@@ -115,7 +198,7 @@ export async function runService(options = {}) {
       cwd,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...env, NODE_ENV: "production", HOSTNAME: config.host, PORT: String(config.port) },
+      env: { ...env, CRON_SECRET: sweepSecret, NODE_ENV: "production", HOSTNAME: config.host, PORT: String(config.port) },
     });
     child.stdout.on("data", (chunk) => writeStructured(log, "info", chunk));
     child.stderr.on("data", (chunk) => writeStructured(log, "error", chunk));
@@ -135,6 +218,8 @@ export async function runService(options = {}) {
     restartCount += 1;
   }
 
+  clearTimeout(firstSweep);
+  clearInterval(sweepTimer);
   log.end();
 }
 

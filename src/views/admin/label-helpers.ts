@@ -13,6 +13,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { printWhenImagesReadyScript } from "./print-helpers";
+import { localCairoFontFace } from "@/lib/local-fonts";
 
 // ───── Types ─────
 
@@ -440,8 +441,6 @@ function labelInnerCss(portrait: boolean, qrMm: number, rendering: string): stri
   `;
 }
 
-const CAIRO_FONT_IMPORT = "@import url('https://fonts.googleapis.com/css2?family=Cairo:wght@600;700;800;900&display=swap');";
-
 /**
  * Sheet mode: tile many labels into a CSS grid on A4/A5/Letter/custom pages.
  * Each cell is exactly widthMm×heightMm (barcode/QR never resized); pages break
@@ -461,7 +460,7 @@ function sheetLabelCss(settings: LabelSettings, opts: { screen?: boolean }): str
   const justify = settings.autoCenter ? "center" : "start";
 
   return `
-    ${CAIRO_FONT_IMPORT}
+    ${localCairoFontFace()}
     ${opts.screen ? "" : `@page { size: ${paperW}mm ${paperH}mm; margin: 0; }`}
     * { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     ${opts.screen ? "" : `html, body { margin: 0; padding: 0; background: #fff; }`}
@@ -520,7 +519,7 @@ export function labelCss(settings: LabelSettings, opts: { screen?: boolean } = {
   const qrMm = portrait ? Math.min(w - 6, 28) : 13;
 
   return `
-    ${CAIRO_FONT_IMPORT}
+    ${localCairoFontFace()}
     ${opts.screen ? "" : `@page { size: ${pageW}mm ${pageH}mm; margin: 0; }`}
     * { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     ${opts.screen ? "" : `html, body { margin: 0; padding: 0; background: #fff; }`}

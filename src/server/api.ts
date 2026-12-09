@@ -5925,6 +5925,28 @@ function websiteLogoStoragePath(value: unknown): string | null {
   }
 }
 
+const WEBSITE_LOGO_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+/**
+ * A logo uploaded to the shop server's local storage: it must be a finished, public «settings/logo»
+ * upload in an allowed picture format. Returns the permanent local link to store.
+ */
+async function verifiedLocalWebsiteLogo(
+  runtime: ReturnType<typeof getAjnRuntimeConfig>,
+  value: string,
+): Promise<string | "invalid" | "missing"> {
+  if (!isLocalStorageHttpPath(value)) return "invalid";
+  const ref = parseLocalStorageHttpToken(value.slice("/api/local-files/".length));
+  if (!ref.startsWith("ajn-local://settings/")) return "invalid";
+  const provider = createStorageProvider(runtime);
+  const visitor = { id: -1, isAdmin: false, permissions: [] as string[] };
+  if (!(await provider.exists({ ref, actor: visitor }))) return "missing";
+  const stored = await provider.open({ ref, actor: visitor });
+  if (!WEBSITE_LOGO_MIME_TYPES.has(stored.mime) || stored.metadata?.legacyFolder !== "settings/logo")
+    return "invalid";
+  return localStorageHttpPath(ref);
+}
+
 async function storageObjectExists(path: string) {
   const response = await cloudStorageProvider().getObject(STORAGE_BUCKET, path, "HEAD");
   return response.ok;
@@ -29177,7 +29199,13 @@ async function handleHrAdmin(
     }
     if (method === "DELETE") {
       if (!canSimpleSalary("manage")) return error("لا تملك صلاحية حذف الرواتب", 403);
-      const deleted = await db.transaction(async (tx) => {
+      // A refused delete is the user's answer (gone / already paid), not a server failure.
+      class SimpleSalaryDeleteRefused extends Error {
+        constructor(message: string, readonly status: 404 | 409) { super(message); }
+      }
+      let deleted: any;
+      try {
+      deleted = await db.transaction(async (tx) => {
         const current = simpleRows<any>(await tx.execute(sql`
           select l.id,l.payroll_run_id as "runId",l.staff_id,l.amount_paid,l.payment_status,r.period
           from payroll_lines l
@@ -29185,16 +29213,20 @@ async function handleHrAdmin(
           where l.id=${lineId} and r.run_kind='simple' and r.deleted_at is null
           for update
         `))[0];
-        if (!current) throw new Error("سجل الراتب غير موجود");
+        if (!current) throw new SimpleSalaryDeleteRefused("سجل الراتب غير موجود", 404);
         if (String(current.payment_status) === "paid" || Number(current.amount_paid || 0) > 0) {
-          throw new Error("لا يمكن حذف راتب تم صرفه أو دُفع منه مبلغ");
+          throw new SimpleSalaryDeleteRefused("لا يمكن حذف راتب تم صرفه أو دُفع منه مبلغ", 409);
         }
         const payment = simpleRows<any>(await tx.execute(sql`select id from employee_salary_payments where payroll_line_id=${lineId} and status='paid' limit 1`))[0];
-        if (payment) throw new Error("لا يمكن حذف راتب مرتبط بحركة صرف");
+        if (payment) throw new SimpleSalaryDeleteRefused("لا يمكن حذف راتب مرتبط بحركة صرف", 409);
         await tx.execute(sql`delete from payroll_lines where id=${lineId}`);
         await tx.execute(sql`update payroll_runs set total_gross=(select coalesce(sum(gross_salary),0) from payroll_lines where payroll_run_id=payroll_runs.id),total_deductions=(select coalesce(sum(penalty_amount),0) from payroll_lines where payroll_run_id=payroll_runs.id),total_net=(select coalesce(sum(net_salary),0) from payroll_lines where payroll_run_id=payroll_runs.id),updated_at=now() where id=${Number(current.runId)}`);
         return current;
       });
+      } catch (cause) {
+        if (!(cause instanceof SimpleSalaryDeleteRefused)) throw cause;
+        return error(cause.message, cause.status, { code: cause.status === 404 ? "NOT_FOUND" : "CONFLICT", retryable: false });
+      }
       void logAdminActivity(req, "salary_deleted", "salary", lineId, {
         employeeId: deleted.staff_id,
         month: deleted.period,
@@ -40840,8 +40872,8 @@ async function handleKoshaWorkOrders(
         coalesce((select count(*)::int from kosha_work_order_assets a where a.work_order_id=wo.id and a.checked_out_at is not null and a.returned_at is null),0) as unreturned_assets
       from kosha_work_orders wo join kosha_bookings b on b.id=wo.booking_id left join koshas k on k.id=b.kosha_id left join staff s on s.id=wo.leader_id
       where ${where} and (${status ?? ""} = '' or wo.status = ${status ?? ""})
-        and (${from ?? ""} = '' or wo.required_arrival_at >= ${from ?? ""}::timestamp)
-        and (${to ?? ""} = '' or wo.required_arrival_at < (${to ?? ""}::date + interval '1 day'))
+        and (${from ?? ""} = '' or wo.required_arrival_at >= nullif(${from ?? ""}, '')::timestamp)
+        and (${to ?? ""} = '' or wo.required_arrival_at < (nullif(${to ?? ""}, '')::date + interval '1 day'))
         and (${staffId}::int is null or exists (select 1 from kosha_work_order_members fm where fm.work_order_id=wo.id and fm.staff_id=${staffId} and fm.removed_at is null))
       order by wo.required_arrival_at nulls last, wo.created_at desc
     `)) as any
@@ -43131,7 +43163,7 @@ async function handleAdmin(
           count(distinct r.source_id)::int as bookings
         from stock_reservations r join products p on p.id = r.product_id
         where ${active}
-        group by r.product_id, name, barcode, price, cost
+        group by r.product_id, p.id
         order by qty desc limit 100
       `),
       db.execute(sql`
@@ -51778,7 +51810,8 @@ async function handleAdmin(
         return error(message, status);
       };
       try {
-        if (!STORAGE_URL || !STORAGE_SERVICE_KEY)
+        const runtime = getAjnRuntimeConfig();
+        if (runtime.mode === "cloud" && (!STORAGE_URL || !STORAGE_SERVICE_KEY))
           return failLogoUpload(
             "تخزين الصور غير مهيأ حالياً. تواصل مع مسؤول النظام.",
             503,
@@ -51799,18 +51832,35 @@ async function handleAdmin(
             "يجب رفع الشعار إلى التخزين أولاً. أعد المحاولة.",
             422,
           );
-        const path = websiteLogoStoragePath(rawLogoUrl);
-        if (!path)
-          return failLogoUpload(
-            "رابط الشعار غير صالح أو لا ينتمي لتخزين الموقع.",
-            400,
-          );
-        if (!(await storageObjectExists(path)))
-          return failLogoUpload(
-            "تعذر التحقق من حفظ الشعار في التخزين. أعد المحاولة.",
-            422,
-          );
-        const logoUrl = publicStorageUrl(path);
+        let logoUrl: string;
+        if (runtime.mode === "local") {
+          // On the shop server the logo is uploaded to local storage like every other picture.
+          const local = await verifiedLocalWebsiteLogo(runtime, rawLogoUrl);
+          if (local === "invalid")
+            return failLogoUpload(
+              "رابط الشعار غير صالح أو لا ينتمي لتخزين الموقع.",
+              400,
+            );
+          if (local === "missing")
+            return failLogoUpload(
+              "تعذر التحقق من حفظ الشعار في التخزين. أعد المحاولة.",
+              422,
+            );
+          logoUrl = local;
+        } else {
+          const path = websiteLogoStoragePath(rawLogoUrl);
+          if (!path)
+            return failLogoUpload(
+              "رابط الشعار غير صالح أو لا ينتمي لتخزين الموقع.",
+              400,
+            );
+          if (!(await storageObjectExists(path)))
+            return failLogoUpload(
+              "تعذر التحقق من حفظ الشعار في التخزين. أعد المحاولة.",
+              422,
+            );
+          logoUrl = publicStorageUrl(path);
+        }
         const previous = await db.query.settingsTable.findFirst({
           where: eq(settingsTable.key, "logoUrl"),
         });
@@ -77420,7 +77470,7 @@ async function handleCateringErp(req: NextRequest, parts: string[]) {
         sql`select item_name,sum(quantity)::float quantity,sum(line_total)::float sales,sum(line_cost)::float cost from catering_order_items oi join catering_orders o on o.id=oi.order_id where coalesce(o.event_date,o.created_at::date) between ${from}::date and ${to}::date and o.status<>'cancelled' group by item_name order by sales desc`,
       ),
       db.execute(
-        sql`select payment_method,count(*)::int count,sum(amount)::float amount from catering_payments p join catering_orders o on o.id=p.order_id where p.status='confirmed' and coalesce(o.event_date,o.created_at::date) between ${from}::date and ${to}::date group by payment_method`,
+        sql`select p.payment_method,count(*)::int count,sum(p.amount)::float amount from catering_payments p join catering_orders o on o.id=p.order_id where p.status='confirmed' and coalesce(o.event_date,o.created_at::date) between ${from}::date and ${to}::date group by p.payment_method`,
       ),
     ]);
     return json({

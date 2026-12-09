@@ -3,6 +3,7 @@ import { db, settingsTable } from "@workspace/db";
 import { DEFAULT_APPEARANCE_SETTINGS, normalizeAppearanceSettings } from "@/lib/appearance";
 import { findActiveSeason, normalizeSeasonalThemes } from "@/lib/seasonal-themes";
 import { normalizeReceiptBrand } from "@/lib/receipt-brand";
+import { HISTORICAL_SUPABASE_PUBLIC_PREFIX } from "@/server/storage/historical-media";
 
 export const PUBLIC_SETTINGS_TAG = "ajn-public-settings";
 export const PUBLIC_SETTINGS_REVALIDATE_SECONDS = 300;
@@ -67,6 +68,11 @@ export async function loadSiteSettings(): Promise<Record<string, any>> {
   return result;
 }
 
+function servesArchivedCloudMedia(url: string): boolean {
+  return process.env.AJN_RUNTIME_MODE === "local" && process.env.AJN_HISTORICAL_ARCHIVE_ENABLED === "true" &&
+    url.startsWith(HISTORICAL_SUPABASE_PUBLIC_PREFIX);
+}
+
 export function publicSettingsPayload(settings: Record<string, any>) {
   const phone = String(settings.phones?.[0] ?? settings.phone ?? "").trim();
   const social = settings.social && typeof settings.social === "object" ? settings.social : {};
@@ -93,7 +99,9 @@ export function publicSettingsPayload(settings: Record<string, any>) {
       whatsapp: String(social.whatsapp || ""),
       tiktok: cleanPublicUrl(social.tiktok),
     },
-    logo_url: logoUrl.startsWith("data:image/") ? "/api/media/settings/logo" : logoUrl,
+    // A data: logo, or (on the shop's local server) a logo still pointing at the retired cloud bucket,
+    // is served by the app's own media route, which reads the local archive copy.
+    logo_url: logoUrl.startsWith("data:image/") || servesArchivedCloudMedia(logoUrl) ? "/api/media/settings/logo" : logoUrl,
     logo_metadata: settings.logoMetadata && typeof settings.logoMetadata === "object" ? settings.logoMetadata : {},
     image_settings: {
       ...DEFAULT_SITE_SETTINGS.imageSettings,
