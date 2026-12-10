@@ -57,6 +57,15 @@ check("credit application only settles documents of the same customer account", 
 check("credit application is audited and manager-only", creditApply.includes("'customer_credit_applied'") && api.includes("توزيع رصيد العميل على السجلات متاح للمدير فقط.") && /db\.transaction\(\(tx\) =>\s*applyCustomerCredit\(/.test(api));
 check("statement receipts settle the oldest open records before keeping credit", statement.includes("allocations: receiptPlan.map(") && statement.includes("planOldestFirst(") && statement.includes('doc.linkedById && doc.sourceType !== "service_order"'));
 {
+  // One banner + dialog for both statements (customer file and المحاسبة ← كشف حساب), and its toasts must render.
+  const creditUi = readFileSync("src/views/admin/customer-credit-distribution.tsx", "utf8");
+  const accountingUi = readFileSync("src/views/admin/accounting.tsx", "utf8");
+  const app = readFileSync("src/App.tsx", "utf8");
+  check("credit distribution UI posts the confirmed oldest-first plan to the one credit-application route", creditUi.includes('"/admin/receipt-vouchers/credit-application"') && creditUi.includes("apply.mutate(credit.plan)"));
+  check("customer file and accounting statement share the same credit distribution", statement.includes("<CustomerCreditDistribution") && accountingUi.includes("<CustomerCreditDistribution customerId={selected.id}"));
+  check("sonner toasts are mounted once at the app root", app.includes('from "@/components/ui/sonner"') && app.includes("<SonnerToaster"));
+}
+{
   const { planOldestFirst } = await import("../src/lib/oldest-first-plan.ts");
   const docs = [
     { sourceType: "sales_invoice", sourceId: 3, date: "2026-09-01", available: 50, supported: true },

@@ -15,6 +15,7 @@ import { AccountingBooksPanel, type BooksView } from "./accounting-books-panel";
 import { AccountingPeriodPanel } from "./accounting-period-panel";
 import { DinarGuilloche } from "./accounting-dinar";
 import { CustomerReceivableAging } from "./customer-receivable-aging";
+import { CustomerCreditDistribution } from "./customer-credit-distribution";
 import { exportReport, type ReportColumn } from "@/lib/pdf-report";
 import { logoSrc, usePublicSettings } from "@/lib/public-settings";
 import { findAccountingReferenceTransaction } from "./accounting-reference-details";
@@ -938,6 +939,8 @@ function StatementTab() {
             <StatCard label="إجمالي المتبقي" value={formatCurrency(statementTotals.outstandingBalance)}
               accent={statementTotals.outstandingBalance > 0 ? "text-status-warning" : "text-status-success"} />
           </div>
+          {/* Receipt money kept as credit can settle these open records (manager only; hidden without access). */}
+          <CustomerCreditDistribution customerId={selected.id} customerName={data.customer.name || selected.name} />
           {!fromDate && !toDate && (data.totals.customerCredit ?? 0) > 0 && (
             <p className="rounded-lg border border-status-success/30 bg-status-success/5 px-3 py-2 text-xs text-muted-foreground">
               للعميل رصيد دائن <strong className="text-status-success tabular-nums">{formatCurrency(data.totals.customerCredit ?? 0)}</strong> (مرتجعات أو سندات قبض غير مخصصة)،

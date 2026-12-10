@@ -5,6 +5,7 @@ import { Switch, Route, Redirect, Router as WouterRouter } from "wouter";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { queryClient } from "@/lib/query-client";
 import { Toaster } from "@/components/ui/toaster";
+import { Toaster as SonnerToaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import NotFound from "@/views/not-found";
 import { Layout } from "@/components/layout/Layout";
@@ -379,6 +380,9 @@ function App() {
             <Router />
           </WouterRouter>
           <Toaster />
+          {/* Screens that call `toast` from "sonner" (customer statement, credit distribution, salaries,
+              invoice, favorites, preparation) render here; without it their messages were silently dropped. */}
+          <SonnerToaster position="bottom-right" dir="rtl" />
         </PrintProvider>
       </TooltipProvider>
     </QueryClientProvider>
