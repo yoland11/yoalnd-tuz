@@ -285,7 +285,9 @@ function CustomerLookup({
         `/admin/sales-invoices/customer-search?search=${encodeURIComponent(deferredSearch)}`,
       ),
     enabled: open && deferredSearch.length >= 1,
-    staleTime: 30_000,
+    // Always ask again: a customer saved a moment ago (account prompt, العملاء page) must show
+    // up on the next search instead of a cached «لا يوجد عميل مطابق».
+    staleTime: 0,
   });
 
   const showResults = open && deferredSearch.length >= 1;

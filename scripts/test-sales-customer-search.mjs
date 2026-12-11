@@ -33,4 +33,25 @@ const customerSearchStart = handler.indexOf("if (isCustomerSearch)");
 const customerSearch = handler.slice(customerSearchStart, customerSearchStart + 1_500);
 assert.doesNotMatch(customerSearch, /businessName/, "Search only selects fields present in the production customer schema");
 
+// Dec 2026: a customer saved a moment ago, a phone typed as 07…, or ه/ة, ى/ي and hamza spellings
+// all showed «لا يوجد عميل مطابق».
+assert.match(lookup, /staleTime:\s*0\b/, "Lookup asks the server again instead of reusing an old empty result");
+assert.match(customerSearch, /customerSearchMatch\(query, \[customersTable\.name, customersTable\.fullName\]\)/, "Invoice search uses the shared spelling- and phone-tolerant match");
+assert.match(api, /function customerSearchMatch\([\s\S]{0,700}foldedArabicColumn\(column\)[\s\S]{0,300}phoneSearchCore|function customerSearchMatch\([\s\S]{0,700}phoneSearchCore[\s\S]{0,300}foldedArabicColumn\(column\)/, "Match folds Arabic letters and strips the phone prefix");
+assert.match(api, /translate\(lower\(coalesce\(\$\{column\}, ''\)\), \$\{ARABIC_FOLD_FROM \+ ARABIC_DROP\}, \$\{ARABIC_FOLD_TO\}\)/, "SQL folding uses the same letter tables as foldArabic()");
+{
+  const { foldArabic, phoneSearchCore, ARABIC_FOLD_FROM, ARABIC_FOLD_TO } = await import("../src/lib/arabic-search.ts");
+  assert.equal(ARABIC_FOLD_FROM.length, ARABIC_FOLD_TO.length, "Every folded letter has a replacement");
+  assert.equal(foldArabic("أحمد"), foldArabic("احمد"));
+  assert.equal(foldArabic("إيمان"), foldArabic("ايمان"));
+  assert.equal(foldArabic("فاطمة"), foldArabic("فاطمه"));
+  assert.equal(foldArabic("مصطفى"), foldArabic("مصطفي"));
+  assert.equal(foldArabic("عَلِيّ"), "علي");
+  assert.equal(foldArabic("عباس  و  منى"), foldArabic("عباس و منى"));
+  assert.equal(phoneSearchCore("07801112"), "7801112");
+  assert.equal(phoneSearchCore("9647801112233"), "7801112233");
+  assert.equal(phoneSearchCore("009647801"), "7801");
+  assert.equal(phoneSearchCore("07"), "", "Too few digits do not match every phone");
+}
+
 console.log("Sales invoice customer search contract passed.");

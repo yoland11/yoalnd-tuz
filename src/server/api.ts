@@ -760,6 +760,7 @@ import {
   normalizeIraqiPhone,
   normalizePhoneDigits,
 } from "@/lib/phone";
+import { ARABIC_DROP, ARABIC_FOLD_FROM, ARABIC_FOLD_TO, foldArabic, phoneSearchCore } from "@/lib/arabic-search";
 import {
   colorKey,
   normalizeColor,
@@ -10525,6 +10526,27 @@ async function findCustomerByPhone(
     .where(inArray(customersTable.phone, variants))
     .limit(1);
   return customer ?? null;
+}
+
+/** A text column folded the same way as foldArabic() (hamza forms, ى/ي, ة/ه, harakat, spaces). */
+function foldedArabicColumn(column: Parameters<typeof ilike>[0]) {
+  return sql`regexp_replace(translate(lower(coalesce(${column}, '')), ${ARABIC_FOLD_FROM + ARABIC_DROP}, ${ARABIC_FOLD_TO}), '[[:space:]]+', ' ', 'g')`;
+}
+
+/**
+ * Customer picker match: the name in any common Arabic spelling, or the phone in any Iraqi
+ * format (0770…, 964770…, +964 770…). Stored phones are always 9647…, so a typed leading 0
+ * must not stop the match.
+ */
+function customerSearchMatch(query: string, nameColumns: Array<Parameters<typeof ilike>[0]>) {
+  const escape = (value: string) => value.replace(/[\\%_]/g, "\\$&");
+  const folded = foldArabic(query);
+  const core = phoneSearchCore(normalizePhoneDigits(query));
+  return or(
+    ...(folded ? nameColumns.map((column) => sql`${foldedArabicColumn(column)} LIKE ${`%${escape(folded)}%`}`) : []),
+    ilike(customersTable.phone, `%${escape(query)}%`),
+    core ? like(customersTable.phone, `%${core}%`) : sql`false`,
+  );
 }
 
 async function ensureCustomerForPhone(phone: string, name?: string, executor: any = db) {
@@ -53095,12 +53117,12 @@ async function handleAdmin(
           phoneMap.get(normalizeIraqiPhone(c.phone) ?? c.phone)?.total ?? 0,
       }));
       if (search) {
-        const s = search.toLowerCase();
+        const s = foldArabic(search);
         const phoneSearch = normalizePhoneDigits(search);
         const normalizedPhoneSearch = normalizeIraqiPhone(search);
         result = result.filter(
           (c) =>
-            c.name.toLowerCase().includes(s) ||
+            (s !== "" && foldArabic(c.name).includes(s)) ||
             c.phone.includes(phoneSearch || search) ||
             formatIraqiPhone(c.phone).includes(phoneSearch || search) ||
             (normalizedPhoneSearch !== null &&
@@ -53182,9 +53204,7 @@ async function handleAdmin(
         where: and(
           ne(customersTable.status, "deleted"),
           or(
-            ilike(customersTable.name, `%${q}%`),
-            ilike(customersTable.fullName, `%${q}%`),
-            ilike(customersTable.businessName, `%${q}%`),
+            customerSearchMatch(q, [customersTable.name, customersTable.fullName, customersTable.businessName]),
             digits
               ? like(customersTable.phone, `%${digits}%`)
               : (sql`false` as any),
@@ -57655,16 +57675,11 @@ async function handleSalesInvoices(
     if (method !== "GET") return error("طريقة الطلب غير مدعومة", 405);
     const query = (req.nextUrl.searchParams.get("search") ?? "").trim().slice(0, 100);
     if (query.length < 1) return json([]);
-    const pattern = `%${query.replace(/[\\%_]/g, "\\$&")}%`;
     const customers = await db.query.customersTable.findMany({
       columns: { id: true, name: true, fullName: true, phone: true },
       where: and(
         ne(customersTable.status, "deleted"),
-        or(
-          ilike(customersTable.name, pattern),
-          ilike(customersTable.fullName, pattern),
-          ilike(customersTable.phone, pattern),
-        ),
+        customerSearchMatch(query, [customersTable.name, customersTable.fullName]),
       ),
       orderBy: [desc(customersTable.id)],
       limit: 12,
