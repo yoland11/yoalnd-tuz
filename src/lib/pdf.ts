@@ -140,6 +140,17 @@ function createPdfSnapshot(element: HTMLElement) {
   wrapper.style.zIndex = "-1";
 
   const clone = element.cloneNode(true) as HTMLElement;
+  // Report hosts are parked off-screen with a class (position:fixed; left:-10000px). The copy keeps
+  // that class, so it would sit outside the area html2canvas draws and the PDF came out blank.
+  // Only the copy's own placement is reset; relative keeps it a containing block for its children.
+  const rootPosition = window.getComputedStyle(element).position;
+  if (rootPosition === "fixed" || rootPosition === "absolute") {
+    clone.style.position = "relative";
+    clone.style.left = "auto";
+    clone.style.top = "auto";
+    clone.style.right = "auto";
+    clone.style.bottom = "auto";
+  }
   wrapper.appendChild(clone);
   document.body.appendChild(wrapper);
 

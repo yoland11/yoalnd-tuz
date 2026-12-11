@@ -1,5 +1,6 @@
 import { formatCurrency } from "@/lib/money";
 import { localCairoFontFace } from "@/lib/local-fonts";
+import { paginateWithTotals } from "@/lib/page-totals";
 import { buildBrandedReceiptHtml, type BrandedReceiptDoc, type BrandedReceiptSize } from "@/lib/branded-receipt";
 import { currentReceiptBrand, type ReceiptBrand } from "@/lib/receipt-brand";
 import {
@@ -1068,7 +1069,16 @@ export function salesInvoiceRegisterSheetCss() {
     .sales-register-sheet .report-table th { text-align:center; padding:5px 4px; }
     .sales-register-sheet .report-table td { padding:5px 4px; text-align:center; }
     .sales-register-sheet .report-table td.name { text-align:right; }
+    .sales-register-sheet .report-table th,.sales-register-sheet .report-table td { line-height:1.35; white-space:nowrap; }
     .sales-register-sheet .report-table tr { break-inside:avoid; page-break-inside:avoid; }
+    .sales-register-sheet .register-page + .register-page { break-before:page; page-break-before:always; }
+    .sales-register-sheet .register-continued { display:flex; justify-content:space-between; gap:8px; margin:0 0 5px; font-size:10px; font-weight:700; }
+    .sales-register-sheet .register-pageno { margin:4px 0 0; text-align:left; font-size:9px; color:#333; }
+    .sales-register-sheet .page-totals { break-inside:avoid; page-break-inside:avoid; }
+    .sales-register-sheet .page-totals td { background:#f2f2f2; font-weight:800; }
+    .sales-register-sheet .page-totals tr:first-child td { border-top:2px solid #000; }
+    .sales-register-sheet .page-totals td.label { text-align:right; }
+    .sales-register-sheet .page-totals tr.grand td { background:#e4e4e4; font-size:10px; }
     .sales-register-sheet .num { direction:ltr; unicode-bidi:isolate; white-space:nowrap; font-variant-numeric:tabular-nums; }
     .sales-register-sheet .empty-row { padding:18px !important; text-align:center !important; }
     .sales-register-pdf-host { position:fixed; left:-10000px; top:0; width:279mm; padding:0; overflow:visible; background:#fff; color:#000; }
@@ -1085,12 +1095,39 @@ export function salesInvoiceRegisterPrintHtml(input: SalesInvoiceRegisterPrintIn
   const dateText = (value?: string | null) => value ? statementDate(value) : "—";
   const paymentStatus = (value?: string | null) => salesInvoiceRegisterPaymentStatusAr[String(value ?? "")] || String(value || "—");
   const paymentMethod = (value?: string | null) => salesInvoiceRegisterPaymentMethodAr[String(value ?? "")] || String(value || "—");
-  const rows = input.rows.map((row, index) => `<tr><td class="num">${statementEsc(index + 1)}</td><td class="num">${statementEsc(row.invoiceNo)}</td><td class="num">${statementEsc(dateText(row.date))}</td><td class="name">${statementEsc(row.customerName || "عميل نقدي")}</td><td class="num">${statementEsc(formatCurrency(row.total))}</td><td class="num">${statementEsc(formatCurrency(row.paidAmount))}</td><td class="num">${statementEsc(formatCurrency(row.remainingAmount))}</td><td>${statementEsc(paymentStatus(row.paymentStatus))}</td><td>${statementEsc(paymentMethod(row.paymentMethod))}</td><td class="name">${statementEsc(row.employeeName || "—")}</td></tr>`).join("") || "<tr><td colspan=\"10\" class=\"empty-row\">لا توجد فواتير مطابقة للفلاتر المحددة.</td></tr>";
+  // Rows per printed A4-landscape page: the first page also carries the header, meta and summary
+  // cards. Cells do not wrap (long names are shortened), so every row has the same height and each
+  // page keeps its own totals at the bottom.
+  const REGISTER_FIRST_PAGE_ROWS = 14;
+  const REGISTER_OTHER_PAGE_ROWS = 24;
+  const money = (value: number | string | null | undefined) => statementEsc(formatCurrency(value ?? 0));
+  // Shortened as text (not a CSS clip box): html2canvas cuts clipped Arabic text in half in the PDF.
+  const clipText = (value: string, max: number) => { const chars = Array.from(value); return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : value; };
+  const rowHtml = (row: SalesInvoiceRegisterPrintRow, index: number) => `<tr><td class="num">${statementEsc(index + 1)}</td><td class="num">${statementEsc(row.invoiceNo)}</td><td class="num">${statementEsc(dateText(row.date))}</td><td class="name">${statementEsc(clipText(row.customerName || "عميل نقدي", 40))}</td><td class="num">${money(row.total)}</td><td class="num">${money(row.paidAmount)}</td><td class="num">${money(row.remainingAmount)}</td><td>${statementEsc(paymentStatus(row.paymentStatus))}</td><td>${statementEsc(paymentMethod(row.paymentMethod))}</td><td class="name">${statementEsc(clipText(row.employeeName || "—", 24))}</td></tr>`;
+  const pages = paginateWithTotals(
+    input.rows,
+    ["total", "paidAmount", "remainingAmount"] as const,
+    (row, key) => row[key],
+    { firstPage: REGISTER_FIRST_PAGE_ROWS, otherPages: REGISTER_OTHER_PAGE_ROWS },
+  );
+  const totalsRow = (label: string, count: number, totals: { total: number; paidAmount: number; remainingAmount: number }, grand = false) =>
+    `<tr${grand ? " class=\"grand\"" : ""}><td class="label" colspan="4">${statementEsc(label)} <span class="num">(${statementEsc(count)} فاتورة)</span></td><td class="num">${money(totals.total)}</td><td class="num">${money(totals.paidAmount)}</td><td class="num">${money(totals.remainingAmount)}</td><td colspan="3"></td></tr>`;
+  const tableHead = "<thead><tr><th>#</th><th>رقم الفاتورة</th><th>التاريخ</th><th>العميل</th><th>الإجمالي</th><th>المدفوع</th><th>المتبقي</th><th>حالة الدفع</th><th>طريقة الدفع</th><th>الموظف</th></tr></thead>";
+  const pageTotalsHtml = (page: (typeof pages)[number]) => {
+    const last = page.page === page.pageCount;
+    if (page.pageCount === 1) return totalsRow("المجموع", page.rows.length, page.pageTotals, true);
+    return totalsRow("مجموع هذه الصفحة", page.rows.length, page.pageTotals)
+      + totalsRow(last ? "المجموع الكلي لكل الصفحات" : "المجموع المتراكم حتى هذه الصفحة", page.runningCount, page.runningTotals, last);
+  };
   const logo = input.logoUrl ? `<img class="register-logo" src="${statementEsc(input.logoUrl)}" alt="AJN" onerror="this.remove()">` : "<div></div>";
   const contact = [input.companyAddress, input.companyPhone, input.companyWebsite].filter(Boolean).map(statementEsc).join(" · ");
   const period = input.periodFrom || input.periodTo ? `${dateText(input.periodFrom)} — ${dateText(input.periodTo)}` : "كل الفترات";
   const filters = input.filters?.filter(Boolean).join(" · ") || "بدون فلاتر إضافية";
-  return `<main class="report-sheet sales-register-sheet"><header class="report-head">${logo}<div><div class="report-company">${statementEsc(input.companyName || AJN_COMPANY_NAME)}</div><h1 class="report-title">سجل فواتير المبيعات</h1><p class="register-subtitle">تقرير حسب الموظف والفلاتر المحددة</p></div><div class="report-meta">تاريخ الطباعة: <span class="num">${statementEsc(englishDateTime.format(new Date()))}</span><br>عدد الفواتير: <span class="num">${statementEsc(input.rows.length)}</span></div></header><section class="register-meta"><div><strong>الموظف</strong><span>${statementEsc(input.employeeName)}</span></div><div><strong>الفترة</strong><span class="num">${statementEsc(period)}</span></div><div><strong>الفلاتر</strong><span>${statementEsc(filters)}</span></div></section><section class="report-summary"><div class="report-stat"><span>عدد الفواتير</span><strong class="num">${statementEsc(input.rows.length)}</strong></div><div class="report-stat"><span>إجمالي المبيعات</span><strong class="num">${statementEsc(formatCurrency(input.totalSales))}</strong></div><div class="report-stat"><span>إجمالي المدفوع</span><strong class="num">${statementEsc(formatCurrency(input.totalPaid))}</strong></div><div class="report-stat"><span>إجمالي المتبقي</span><strong class="num">${statementEsc(formatCurrency(input.totalRemaining))}</strong></div></section><table class="report-table"><thead><tr><th>#</th><th>رقم الفاتورة</th><th>التاريخ</th><th>العميل</th><th>الإجمالي</th><th>المدفوع</th><th>المتبقي</th><th>حالة الدفع</th><th>طريقة الدفع</th><th>الموظف</th></tr></thead><tbody>${rows}</tbody></table><footer class="report-footer">${statementEsc(input.companyName || AJN_COMPANY_NAME)}${contact ? `<br>${contact}` : ""}</footer></main>`;
+  const companyTitle = statementEsc(input.companyName || AJN_COMPANY_NAME);
+  const tables = pages.length
+    ? pages.map((page) => `<section class="register-page">${page.page > 1 ? `<div class="register-continued"><span>${companyTitle} — سجل فواتير المبيعات (تابع)</span><span>${statementEsc(input.employeeName)}</span></div>` : ""}<table class="report-table">${tableHead}<tbody>${page.rows.map((row, offset) => rowHtml(row, page.start + offset)).join("")}</tbody><tbody class="page-totals">${pageTotalsHtml(page)}</tbody></table>${page.pageCount > 1 ? `<p class="register-pageno">صفحة <span class="num">${statementEsc(page.page)}</span> من <span class="num">${statementEsc(page.pageCount)}</span></p>` : ""}</section>`).join("")
+    : `<table class="report-table">${tableHead}<tbody><tr><td colspan="10" class="empty-row">لا توجد فواتير مطابقة للفلاتر المحددة.</td></tr></tbody></table>`;
+  return `<main class="report-sheet sales-register-sheet"><header class="report-head">${logo}<div><div class="report-company">${statementEsc(input.companyName || AJN_COMPANY_NAME)}</div><h1 class="report-title">سجل فواتير المبيعات</h1><p class="register-subtitle">تقرير حسب الموظف والفلاتر المحددة</p></div><div class="report-meta">تاريخ الطباعة: <span class="num">${statementEsc(englishDateTime.format(new Date()))}</span><br>عدد الفواتير: <span class="num">${statementEsc(input.rows.length)}</span></div></header><section class="register-meta"><div><strong>الموظف</strong><span>${statementEsc(input.employeeName)}</span></div><div><strong>الفترة</strong><span class="num">${statementEsc(period)}</span></div><div><strong>الفلاتر</strong><span>${statementEsc(filters)}</span></div></section><section class="report-summary"><div class="report-stat"><span>عدد الفواتير</span><strong class="num">${statementEsc(input.rows.length)}</strong></div><div class="report-stat"><span>إجمالي المبيعات</span><strong class="num">${statementEsc(formatCurrency(input.totalSales))}</strong></div><div class="report-stat"><span>إجمالي المدفوع</span><strong class="num">${statementEsc(formatCurrency(input.totalPaid))}</strong></div><div class="report-stat"><span>إجمالي المتبقي</span><strong class="num">${statementEsc(formatCurrency(input.totalRemaining))}</strong></div></section>${tables}<footer class="report-footer">${statementEsc(input.companyName || AJN_COMPANY_NAME)}${contact ? `<br>${contact}` : ""}</footer></main>`;
 }
 
 export function openSalesInvoiceRegisterPrintWindow(input: SalesInvoiceRegisterPrintInput) {

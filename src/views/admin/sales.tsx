@@ -6,6 +6,7 @@ import {
   useDeferredValue,
   useMemo,
 } from "react";
+import { sumMoney } from "@/lib/page-totals";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Plus, Trash2, Search, FileText, Save, RefreshCw,
@@ -1675,6 +1676,20 @@ function InvoiceListView({
                   ))
               }
             </tbody>
+            {!loading && !error && invoices.length > 0 ? (
+              <tfoot>
+                <tr className="border-t-2 border-border/60 bg-muted/30 font-bold">
+                  <td colSpan={4} className="px-4 py-3 text-right">
+                    {totalPages > 1 ? "مجموع هذه الصفحة" : "المجموع"}
+                    <span className="mr-1 text-xs font-medium text-muted-foreground">({invoices.length} فاتورة)</span>
+                  </td>
+                  <td className="px-4 py-3 text-center tabular-nums">{formatCurrency(sumMoney(invoices, (inv) => inv.total))}</td>
+                  <td className="px-4 py-3 text-center tabular-nums">{formatCurrency(sumMoney(invoices, (inv) => inv.paidAmount))}</td>
+                  <td className="px-4 py-3 text-center tabular-nums text-status-warning">{formatCurrency(sumMoney(invoices, (inv) => inv.remainingAmount))}</td>
+                  <td colSpan={7} />
+                </tr>
+              </tfoot>
+            ) : null}
           </table>
         </div>
         {cancellingInvoice && <SalesInvoiceRegisterCancellationDialog invoice={cancellationDetail ?? cancellingInvoice} itemCount={cancellationDetailLoading ? null : cancellationDetail?.items?.length ?? 0} reason={cancelReason} setReason={setCancelReason} password={cancelPassword} setPassword={setCancelPassword} confirmed={cancelConfirmed} setConfirmed={setCancelConfirmed} loadingDetails={cancellationDetailLoading} busy={cancelling} onClose={() => { setCancellingInvoice(null); setCancelReason(""); setCancelPassword(""); setCancelConfirmed(false); }} onConfirm={confirmCancellation} />}
