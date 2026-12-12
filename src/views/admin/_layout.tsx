@@ -1066,6 +1066,7 @@ const NAV_GROUPS: NavGroup[] = [
       navItem("/admin/finance"),
       navItem("/admin/installments"),
       navItem("/admin/finance/master-cash"),
+      navItem("/admin/suppliers"),
       navItem("/admin/finance/request"),
       navItem("/admin/finance/daily-report"),
       navItem("/admin/finance/reconciliation"),
