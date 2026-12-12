@@ -17,6 +17,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { sql } from "drizzle-orm";
 import { db } from "@workspace/db";
 import { shortBookingNumber } from "@/lib/booking-number";
+import { customerProductLine } from "@/lib/booking-product-lines";
 import { bookingEventTypeLabel, readBookingEventType } from "@/lib/booking-event-types";
 import {
   AGREEMENT_DOC_TYPES,
@@ -60,6 +61,8 @@ export type BookingDetailsDeps = {
   availability: (productIds: number[]) => Promise<Map<number, { available: number; reserved: number; isAsset: boolean; trackingMode: string }>>;
   /** Existing asset rows of the booking (prepared, checked out, returned…). */
   operationalAssets: () => Promise<Row[]>;
+  /** Lines of the booking's products tab (catalog and manual), with their notes. */
+  bookingProducts?: () => Promise<Row[]>;
   timeline: (type: string, title: string, body?: string, metadata?: Record<string, unknown>) => Promise<unknown>;
 };
 
@@ -378,15 +381,38 @@ export async function bookingInvoiceDetails(source: "kosha" | "service", id: num
   return { components, designSpecs, terms: approvedTerms.length ? approvedTerms : [...DEFAULT_TERMS] };
 }
 
-/** A stable fingerprint of what the customer agrees to (no costs, no internal notes). */
-function customerFingerprint(snapshot: Row) {
+/**
+ * A stable fingerprint of what the customer agrees to (no costs, no internal notes).
+ * Version 2 also covers the products tab. Versions saved before it are compared
+ * with the version-1 view, so an approval made then is not reported as changed.
+ */
+const FINGERPRINT_VERSION = 2;
+function customerFingerprint(snapshot: Row, version: number = FINGERPRINT_VERSION) {
   const view = {
     components: (snapshot.components ?? []).map((component: Row) => [component.productId, component.name, component.code, component.color, component.size, Number(component.quantity), component.specs, component.customerNote, component.unitPrice]),
     specs: snapshot.design?.specs ?? {},
     mainImages: snapshot.design?.images?.main ?? [],
     finance: snapshot.booking?.finance ? [snapshot.booking.finance.finalPrice, snapshot.booking.finance.discount] : [],
   };
-  return createHash("sha256").update(JSON.stringify(view)).digest("hex");
+  const versioned = version >= 2
+    ? { ...view, products: (snapshot.products ?? []).map((product: Row) => [product.name, product.variant, Number(product.quantity), product.customerNote, Boolean(product.manual)]) }
+    : view;
+  return createHash("sha256").update(JSON.stringify(versioned)).digest("hex");
+}
+
+/** Does the live booking still match what this customer version showed? */
+function matchesCustomerVersion(current: Row, saved: Row | null | undefined) {
+  if (!saved?.fingerprint) return false;
+  return customerFingerprint(current, Number(saved.fingerprintVersion) >= 2 ? 2 : 1) === saved.fingerprint;
+}
+
+/** The products tab as agreement rows: customer copies never carry internal notes. */
+async function agreementProducts(deps: BookingDetailsDeps, docType: AgreementDocType) {
+  const lines = deps.bookingProducts ? await deps.bookingProducts() : [];
+  return lines.filter((line) => line?.status !== "released").map((line) => {
+    const view = customerProductLine(line as any);
+    return docType === "customer" ? view : { ...view, internalNote: line.internalNote ?? null, code: line.barcode ?? null };
+  });
 }
 
 async function buildSnapshot(reference: BookingDetailsReference, docType: AgreementDocType, deps: BookingDetailsDeps, options: { terms: string[]; installationDetails: string | null }) {
@@ -394,15 +420,16 @@ async function buildSnapshot(reference: BookingDetailsReference, docType: Agreem
   const design = await readDesign(reference);
   const all = (await componentRows(db, reference)).map((row) => serializeComponent(row, true));
   const canSeeCosts = deps.can("booking_costs_view", "booking_finance_view");
+  const products = await agreementProducts(deps, docType);
   if (docType === "customer") {
     const components = customerComponents(all as ComponentSnapshot[]);
     const snapshot = {
-      docType, booking, components, terms: options.terms, installationDetails: options.installationDetails,
+      docType, booking, components, products, terms: options.terms, installationDetails: options.installationDetails,
       design: { specs: design.specs, images: { main: design.images.main ?? [], references: design.images.references ?? [] } },
       totals: { quantity: componentTotals(components).quantity },
       generatedAt: new Date().toISOString(),
     };
-    return { ...snapshot, fingerprint: customerFingerprint(snapshot) };
+    return { ...snapshot, fingerprintVersion: FINGERPRINT_VERSION, fingerprint: customerFingerprint(snapshot) };
   }
   const assets = await deps.operationalAssets();
   const byProduct = new Map(assets.map((asset) => [Number(asset.productId), asset]));
@@ -425,7 +452,7 @@ async function buildSnapshot(reference: BookingDetailsReference, docType: Agreem
     };
   });
   return {
-    docType, booking: canSeeCosts ? booking : { ...booking, finance: undefined }, components, design,
+    docType, booking: canSeeCosts ? booking : { ...booking, finance: undefined }, components, products, design,
     installationDetails: options.installationDetails,
     transport: transport ? { vehicle: [transport.vehicle, transport.plate].filter(Boolean).join(" · ") || null, driver: transport.driver ?? null } : null,
     crew,
@@ -453,7 +480,7 @@ async function listAgreements(reference: BookingDetailsReference, deps: BookingD
   let changedSinceApproval = false;
   if (approved) {
     const current = await buildSnapshot(reference, "customer", deps, { terms: [], installationDetails: null });
-    changedSinceApproval = (current as Row).fingerprint !== approved.snapshot?.fingerprint;
+    changedSinceApproval = !matchesCustomerVersion(current as Row, approved.snapshot);
   }
   return {
     agreements: all.map((row) => serializeAgreement(row, canSeeSignature)),
@@ -535,7 +562,7 @@ async function approveAgreement(reference: BookingDetailsReference, agreementId:
     if (!target.file_url) throw new BookingDetailsError("احفظ ملف PDF لهذه النسخة قبل الاعتماد", 409, "CONFLICT");
     // A signature approves only what it saw: refuse if the booking changed after this version was made.
     const current = await buildSnapshot(reference, "customer", deps, { terms: [], installationDetails: null });
-    if ((current as Row).fingerprint !== target.snapshot?.fingerprint)
+    if (!matchesCustomerVersion(current as Row, target.snapshot))
       throw new BookingDetailsError("تغيّرت تفاصيل الحجز بعد إنشاء هذه النسخة؛ أنشئ نسخة جديدة ليوقّع عليها الزبون", 409, "STALE_DATA");
     return first(await tx.execute(sql`
       UPDATE booking_agreements SET status = 'approved', signer_name = ${signerName}, signature_url = ${signatureUrl},

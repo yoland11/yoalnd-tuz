@@ -4,13 +4,15 @@ import vm from "node:vm";
 import ts from "typescript";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { bookingTotalWithProductCharge, getBookingFinancialSummary, workspaceProductLineAmount } from "../src/server/booking-finance";
+import { BookingProductLineError, normalizeBookingProductLines, productLineKey, productLinesCharge, reservationItemsFromLines, storedProductLines } from "../src/lib/booking-product-lines";
 
 const text = readFileSync("src/server/api.ts", "utf8");
 const source = ts.createSourceFile("api.ts", text, ts.ScriptTarget.ES2022, true);
 const handler = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "changeWorkspaceBookingProducts");
 const billingOwner = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "hasOriginalBookingBilling");
-assert.ok(handler && billingOwner);
-const implementation = ts.transpileModule([billingOwner.getText(source), handler.getText(source)].join("\n"), {
+const lineOwner = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "bookingProductLinesOrError");
+assert.ok(handler && billingOwner && lineOwner);
+const implementation = ts.transpileModule([billingOwner.getText(source), lineOwner.getText(source), handler.getText(source)].join("\n"), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText;
 
@@ -32,6 +34,7 @@ for (const sourceType of ["kosha", "service"]) {
   let approved = 50000;
   let applying = false;
   let parentLocked = false;
+  let lineIds = 0;
   const sql = (strings: TemplateStringsArray) => strings.join("?");
   const tx = {
     select: () => ({from: () => ({where: () => ({for: (mode: string) => {
@@ -85,6 +88,8 @@ for (const sourceType of ["kosha", "service"]) {
       holds = [];
     },
     bookingTotalWithProductCharge, workspaceProductLineAmount, money: Number,
+    BookingProductLineError, normalizeBookingProductLines, productLineKey, productLinesCharge, reservationItemsFromLines, storedProductLines,
+    randomUUID: () => `id-${++lineIds}`,
     actor: () => ({}), erpActorFromAdmin: () => ({id: 1, name: "test"}),
     saveBookingOperations: (_: unknown, operations: object, db: typeof tx) => {
       assert.equal(db, tx);
@@ -121,6 +126,35 @@ for (const sourceType of ["kosha", "service"]) {
   assert.equal(remaining, 110000);
   assert.equal(holds.length, 0);
 
+  // Lines: the same product twice with different notes, plus a manual line with no stock.
+  const lines = {action: "reserve", items: [
+    { lineId: "a1", productId: 3, quantity: 2, unitPrice: 22000, discount: 4000, customerNote: "ورد أبيض", internalNote: "من الرف الثاني" },
+    { lineId: "a2", productId: 3, quantity: 1, unitPrice: 22000, discount: 0, customerNote: "ورد أحمر" },
+    { lineId: "m1", kind: "manual", name: "باقة مدخل يدوية", quantity: 1, unitPrice: 30000, discount: 0, internalNote: "شراء من السوق", productId: 99, warehouseId: 4 },
+  ]};
+  await change(reference, {}, lines);
+  assert.equal(row.totalAmount, "252000", "manual lines count in the booking total");
+  assert.equal(remaining, 202000);
+  assert.deepEqual(holds.map((item: any) => [item.productId, item.quantity]), [[3, 3]], "one product held once for both lines; the manual line holds no stock");
+  const stored = (row.bookingDetails ?? row.customFields).bookingOperations;
+  assert.equal(stored.productCharges, 92000);
+  assert.deepEqual(stored.productLines.map((line: any) => [line.lineId, line.kind, line.productId, line.warehouseId, line.customerNote, line.internalNote]), [
+    ["a1", "catalog", 3, null, "ورد أبيض", "من الرف الثاني"],
+    ["a2", "catalog", 3, null, "ورد أحمر", null],
+    ["m1", "manual", null, null, null, "شراء من السوق"],
+  ], "notes stay on their own line; a manual line keeps no product or warehouse");
+  assert.equal(stored.productMeta["3:0"].note, "من الرف الثاني");
+  await change(reference, {}, lines);
+  assert.equal(row.totalAmount, "252000", "saving the same lines again never charges twice");
+  assert.equal(holds.length, 1);
+  await assert.rejects(() => change(reference, {}, {action: "reserve", items: [{ lineId: "x1", productId: 3, quantity: 1, warehouseId: 2 }, { lineId: "x2", productId: 3, quantity: 1, warehouseId: 5 }]}), /مخزن واحد/);
+  await assert.rejects(() => change(reference, {}, {action: "reserve", items: [{ kind: "manual", name: "  ", quantity: 1, unitPrice: 5000 }]}), /اسم المنتج/);
+  assert.equal(row.totalAmount, "252000", "a rejected line changes nothing");
+  await change(reference, {}, {action: "release"});
+  assert.equal(row.totalAmount, "160000");
+  assert.equal(holds.length, 0);
+  assert.ok((row.bookingDetails ?? row.customFields).bookingOperations.productLines.every((line: any) => line.status === "released"), "release marks manual lines released with the charge");
+
   approved = 0;
   await assert.rejects(() => change(reference, {}, products), /مطابقة/);
   assert.equal(row.totalAmount, "160000");
@@ -153,4 +187,5 @@ for (const kind of ["service", "kosha"] as const) {
 }
 
 console.log("PASS workspace product charges: original booking/cash identity, reserve/release, no double-charge retry, atomic rollback, older unexplained payment and invoice ownership (controlled IO)");
+console.log("PASS product lines: same product twice with its own notes holds stock once, manual lines count in the total without stock, one warehouse per product, named manual lines, release covers manual lines");
 console.log("PASS legacy product totals honor the recorded booking balance and show the matching charge breakdown");

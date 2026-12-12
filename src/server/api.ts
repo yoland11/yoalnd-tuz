@@ -72,6 +72,7 @@ import { getLoadingView, runLoadingRequest } from "./booking-loading";
 import { BookingProfitabilityError, getBookingProfitability } from "./booking-profitability";
 import { bookingApprovedPaid, bookingTotalWithProductCharge, getBookingFinancialSummary, workspaceProductLineAmount } from "./booking-finance";
 import { recordedWorkspaceProductCharge } from "@/lib/booking-workspace-pricing";
+import { BookingProductLineError, legacyProductLineId, normalizeBookingProductLines, normalizeProductLineNote, productLineKey, productLinesCharge, reservationItemsFromLines, storedProductLines, type BookingProductLineRecord } from "@/lib/booking-product-lines";
 import { BookingBulkError, runBookingBulkOperation } from "./booking-bulk-operations";
 import { applyPreparationMetadataPatch } from "./booking-preparation-patch";
 import { PreparationAssignmentError } from "./booking-preparation-assignment";
@@ -32798,20 +32799,43 @@ const BOOKING_WAREHOUSE_STAGES = [
   "completed",
 ] as const;
 
+// A line is a catalog product (reserved from stock) or a manual product/service
+// typed for this booking only. Older clients send catalog lines with one `note`,
+// which stays staff-only (see src/lib/booking-product-lines.ts).
 const BookingProductLinesSchema = z.object({
   items: z
     .array(
       z.object({
-        productId: z.coerce.number().int().positive(),
+        lineId: z.string().trim().max(64).nullable().optional(),
+        kind: z.enum(["catalog", "manual"]).nullable().optional(),
+        productId: z.coerce.number().int().positive().nullable().optional(),
         variantId: z.coerce.number().int().positive().nullable().optional(),
+        name: z.string().trim().max(200).nullable().optional(),
+        imageUrl: z.string().trim().max(1000).nullable().optional(),
+        category: z.string().trim().max(120).nullable().optional(),
+        color: z.string().trim().max(120).nullable().optional(),
+        size: z.string().trim().max(120).nullable().optional(),
         quantity: z.coerce.number().positive().max(100000),
         unitPrice: z.coerce.number().min(0).max(1_000_000_000).default(0),
         discount: z.coerce.number().min(0).max(1_000_000_000).default(0),
         warehouseId: z.coerce.number().int().positive().nullable().optional(),
         note: z.string().trim().max(1000).nullable().optional(),
+        customerNote: z.string().max(2000).nullable().optional(),
+        internalNote: z.string().max(2000).nullable().optional(),
+        noteOnSticker: z.boolean().optional(),
+        savedProductId: z.coerce.number().int().positive().nullable().optional(),
       }),
     )
     .max(200),
+});
+
+/** Notes of ONE saved line; no stock, price or total changes. */
+const BookingProductNoteSchema = z.object({
+  action: z.literal("notes"),
+  lineId: z.string().trim().min(1).max(64),
+  customerNote: z.string().max(2000).nullable().optional(),
+  internalNote: z.string().max(2000).nullable().optional(),
+  noteOnSticker: z.boolean().optional(),
 });
 
 const BookingWorkflowSchema = z.object({
@@ -33215,7 +33239,8 @@ async function withProductImages<T extends { items: Array<{ productId?: number |
   if (!summary.items.length) return summary;
   const photos = await bookingServiceProductPhotos({}, summary.items);
   const byProduct = new Map(photos.map((photo) => [photo.productId, photo.imageUrl]));
-  return { ...summary, items: summary.items.map((item) => ({ ...item, imageUrl: item.productId ? byProduct.get(Number(item.productId)) ?? null : null })) };
+  // A line with no catalog product (a manual booking product) keeps its own picture.
+  return { ...summary, items: summary.items.map((item) => ({ ...item, imageUrl: item.productId ? byProduct.get(Number(item.productId)) ?? null : (item as { imageUrl?: string | null }).imageUrl ?? null })) };
 }
 
 async function saveBookingOperations(
@@ -33306,56 +33331,44 @@ async function bookingOperationProducts(reference: BookingOperationsReference) {
   `);
   const meta = (reference.operations.productMeta ?? {}) as Record<string, any>;
   const rows = result.rows ?? result ?? [];
+  // Saved lines (catalog + manual, each with its own notes). Null on bookings saved before lines existed.
+  const stored = storedProductLines(reference.operations);
+  const liveLines = (stored ?? []).filter((line) => line.kind === "catalog" && line.status !== "released");
   const summaries = new Map<number, any>();
+  const products = new Map<number, any>();
   const productIds: number[] = [
-    ...new Set<number>(rows.map((row: any) => Number(row.product_id))),
+    ...new Set<number>([
+      ...rows.map((row: any) => Number(row.product_id)),
+      ...liveLines.map((line) => Number(line.productId)),
+    ]),
   ];
   await Promise.all(
     productIds.map(async (productId: number) => {
       const product = await db.query.productsTable.findFirst({
         where: eq(productsTable.id, productId),
       });
-      if (product)
+      if (product) {
+        products.set(productId, product);
         summaries.set(productId, {
           ...(await getProductStockSummary(product, { excludeSource: { type: reference.entityType, id: reference.id } })),
           category: product.category ?? null,
         });
+      }
     }),
   );
-  return rows.map((row: any) => {
-    const productId = Number(row.product_id);
-    const variantId = row.variant_id == null ? null : Number(row.variant_id);
-    const key = `${productId}:${variantId ?? 0}`;
-    const line = meta[key] ?? {};
-    const quantity = Number(row.quantity ?? 0);
-    const unitPrice = Number(line.unitPrice ?? row.product_price ?? 0);
-    const discount = Number(line.discount ?? 0);
-    const total = workspaceProductLineAmount({ unitPrice, quantity, discount });
+  const keyOf = (row: any) => productLineKey(Number(row.product_id), row.variant_id == null ? null : Number(row.variant_id));
+  const ownReserved = (key: string) => rows
+    .filter((other: any) => keyOf(other) === key && other.status === "reserved")
+    .reduce((sum: number, other: any) => sum + Number(other.quantity ?? 0), 0);
+  const stockFields = (productId: number, variantId: number | null, key: string) => {
     const stock = summaries.get(productId);
     const variant = variantId
       ? stock?.variants?.find((item: any) => item.id === variantId)
       : null;
     return {
-      id: Number(row.id),
-      productId,
-      variantId,
-      productName: row.product_name || `#${productId}`,
-      variantLabel: [row.color, row.size].filter(Boolean).join(" / ") || null,
-      color: row.color ?? null,
-      quantity,
-      unitPrice,
-      discount,
-      total,
-      warehouseId: line.warehouseId ?? null,
-      note: line.note ?? null,
-      status: row.status,
       // Available for this booking (its own holds excluded); reserved = others' holds + this booking's.
       available: Number(variant?.available ?? stock?.available ?? 0),
-      reserved:
-        Number(variant?.reserved ?? stock?.reserved ?? 0) +
-        rows
-          .filter((other: any) => Number(other.product_id) === productId && (other.variant_id == null ? null : Number(other.variant_id)) === variantId && other.status === "reserved")
-          .reduce((sum: number, other: any) => sum + Number(other.quantity ?? 0), 0),
+      reserved: Number(variant?.reserved ?? stock?.reserved ?? 0) + ownReserved(key),
       stockOwnerName: stock?.stockOwnerName ?? null,
       category: stock?.category ?? null,
       // The line's own variants, so the picker works without the store search.
@@ -33367,14 +33380,140 @@ async function bookingOperationProducts(reference: BookingOperationsReference) {
         reserved: item.reserved,
         stock: item.stock,
       })),
+      variant,
+    };
+  };
+  const legacyItem = (row: any) => {
+    const productId = Number(row.product_id);
+    const variantId = row.variant_id == null ? null : Number(row.variant_id);
+    const key = productLineKey(productId, variantId);
+    const line = meta[key] ?? {};
+    const quantity = Number(row.quantity ?? 0);
+    const unitPrice = Number(line.unitPrice ?? row.product_price ?? 0);
+    const discount = Number(line.discount ?? 0);
+    const total = workspaceProductLineAmount({ unitPrice, quantity, discount });
+    const { variant: _variant, ...stock } = stockFields(productId, variantId, key);
+    return {
+      id: Number(row.id),
+      lineId: legacyProductLineId(productId, variantId),
+      kind: "catalog",
+      linked: true,
+      productId,
+      variantId,
+      productName: row.product_name || `#${productId}`,
+      variantLabel: [row.color, row.size].filter(Boolean).join(" / ") || null,
+      color: row.color ?? null,
+      size: row.size ?? null,
+      quantity,
+      unitPrice,
+      discount,
+      total,
+      warehouseId: line.warehouseId ?? null,
+      // Notes saved before line notes existed were never customer-facing.
+      note: line.note ?? null,
+      customerNote: null,
+      internalNote: line.note ?? null,
+      noteOnSticker: false,
+      savedProductId: null,
+      status: row.status,
+      ...stock,
       barcode: row.barcode ?? null,
     };
-  });
+  };
+  if (!stored) return rows.map(legacyItem);
+
+  // The reservation that currently backs each product:variant (newest live row first).
+  const current = new Map<string, any>();
+  for (const row of rows) {
+    const key = keyOf(row);
+    const previous = current.get(key);
+    if (!previous || (previous.status === "released" && row.status !== "released")) current.set(key, row);
+  }
+  const covered = new Set<string>();
+  const items: any[] = [];
+  for (const line of stored) {
+    const lineFields = {
+      lineId: line.lineId,
+      kind: line.kind,
+      linked: line.kind === "catalog",
+      quantity: line.quantity,
+      unitPrice: line.unitPrice,
+      discount: line.discount,
+      total: workspaceProductLineAmount(line),
+      note: line.internalNote,
+      customerNote: line.customerNote,
+      internalNote: line.internalNote,
+      noteOnSticker: line.noteOnSticker,
+    };
+    if (line.kind === "manual") {
+      items.push({
+        id: 0,
+        ...lineFields,
+        productId: null,
+        variantId: null,
+        productName: line.name ?? "منتج يدوي",
+        variantLabel: [line.color, line.size].filter(Boolean).join(" / ") || null,
+        color: line.color,
+        size: line.size,
+        imageUrl: line.imageUrl,
+        warehouseId: null,
+        // Never reserved or deducted: «غير مرتبط بالمخزون».
+        status: line.status === "released" ? "released" : "manual",
+        available: null,
+        reserved: null,
+        stockOwnerName: null,
+        category: line.category,
+        variants: [],
+        barcode: null,
+        savedProductId: line.savedProductId,
+      });
+      continue;
+    }
+    // A released catalog line is history: its reservation rows below tell it.
+    if (line.status === "released") continue;
+    const productId = Number(line.productId);
+    const key = productLineKey(productId, line.variantId);
+    covered.add(key);
+    const row = current.get(key);
+    const product = products.get(productId);
+    const { variant, ...stock } = stockFields(productId, line.variantId, key);
+    const color = row ? row.color ?? null : variant?.color ?? null;
+    const size = row ? row.size ?? null : variant?.size ?? null;
+    items.push({
+      id: Number(row?.id ?? 0),
+      ...lineFields,
+      productId,
+      variantId: line.variantId,
+      productName: row?.product_name || product?.nameAr || product?.name || `#${productId}`,
+      variantLabel: [color, size].filter(Boolean).join(" / ") || null,
+      color,
+      size,
+      warehouseId: line.warehouseId,
+      // No reservation yet (e.g. a repeated booking): the line waits for «حفظ وحجز المخزون».
+      status: row?.status ?? "draft",
+      ...stock,
+      barcode: row?.barcode ?? product?.barcode ?? null,
+      savedProductId: null,
+    });
+  }
+  // Reservations no live line describes (another writer, or history) stay visible as before.
+  for (const row of rows) if (!covered.has(keyOf(row))) items.push(legacyItem(row));
+  return items;
 }
 
 type WorkspaceProductChange =
   | { action: "reserve"; items: z.infer<typeof BookingProductLinesSchema>["items"] }
   | { action: "release" | "consume" };
+
+function bookingProductLinesOrError(items: z.infer<typeof BookingProductLinesSchema>["items"]) {
+  try {
+    const lines = normalizeBookingProductLines(items, () => randomUUID());
+    return { lines, reservations: reservationItemsFromLines(lines) };
+  } catch (cause) {
+    if (cause instanceof BookingProductLineError) throw new CheckoutError(cause.message, 422);
+    throw cause;
+  }
+}
 
 function hasOriginalBookingBilling(details: Record<string, any>) {
   const source = String(details.sourceType ?? details.bookingSource ?? "");
@@ -33420,8 +33559,10 @@ async function changeWorkspaceBookingProducts(reference: BookingOperationsRefere
       throw new CheckoutError("توجد حجوزات منتجات قديمة بلا مبلغ محفوظ. راجع بند المنتجات الحالي قبل تغيير الإجمالي", 409);
 
     const priorCharge = money(operations.productCharges ?? 0);
-    const productCharges = change.action === "reserve"
-      ? money(change.items.reduce((sum, item) => sum + workspaceProductLineAmount(item), 0))
+    // Every line counts in the booking total — manual lines too; only catalog lines touch stock.
+    const planned = change.action === "reserve" ? bookingProductLinesOrError(change.items) : null;
+    const productCharges = planned
+      ? money(productLinesCharge(planned.lines))
       : change.action === "release" ? 0 : priorCharge;
     const total = money(row.totalAmount);
     const nextTotal = bookingTotalWithProductCharge(total, priorCharge, productCharges);
@@ -33445,11 +33586,9 @@ async function changeWorkspaceBookingProducts(reference: BookingOperationsRefere
 
     let nextOperations = { ...operations };
     let stage: string;
-    if (change.action === "reserve") {
-      const items = change.items;
-      const keys = items.map(item => `${item.productId}:${item.variantId ?? 0}`);
-      if (new Set(keys).size !== keys.length)
-        throw new CheckoutError("اجمع الكميات المتكررة للمنتج والمتغير في سطر واحد", 422);
+    if (planned) {
+      // Lines of the same product are summed into ONE reservation (no duplicate holds).
+      const { lines, reservations: items } = planned;
       if (items.length) {
         const selected = await tx.query.productsTable.findMany({ where: inArray(productsTable.id, [...new Set(items.map(item => item.productId))]) });
         if ((await getSoundStoreProducts(selected as any[], tx)).length > 0)
@@ -33462,15 +33601,28 @@ async function changeWorkspaceBookingProducts(reference: BookingOperationsRefere
           if (!available.ok) throw new StockShortageError(available.shortages);
         },
       }, tx);
-      const productMeta = Object.fromEntries(items.map((item, index) => [keys[index], {
-        unitPrice: money(item.unitPrice), discount: money(item.discount), warehouseId: item.warehouseId ?? null, note: item.note ?? null,
-      }]));
-      stage = items.length ? "reserved" : "released";
-      nextOperations = { ...operations, productMeta, productsStage: stage, warehouseStage: operations.warehouseStage ?? stage };
+      // Per-key summary kept for older readers; the preparation leaves (`prep`) are
+      // merged back by the booking write guard, descriptive flags are kept here.
+      const previousMeta = (operations.productMeta ?? {}) as Record<string, any>;
+      const productMeta = Object.fromEntries(items.map((item) => {
+        const { prep: _prep, ...flags } = previousMeta[item.key] && typeof previousMeta[item.key] === "object" ? previousMeta[item.key] : ({} as Record<string, any>);
+        const notes = lines.filter((line) => line.kind === "catalog" && productLineKey(Number(line.productId), line.variantId) === item.key && line.internalNote).map((line) => line.internalNote);
+        return [item.key, {
+          ...flags, unitPrice: money(item.unitPrice), discount: money(item.discount), warehouseId: item.warehouseId ?? null,
+          note: notes.length ? notes.join(" · ").slice(0, 1000) : null,
+        }];
+      }));
+      stage = lines.length ? "reserved" : "released";
+      nextOperations = { ...operations, productMeta, productLines: lines, productsStage: stage, warehouseStage: operations.warehouseStage ?? stage };
     } else {
       stage = change.action === "consume" ? "consumed" : "released";
       if (change.action === "consume") await consumeReservations(entityType, id, actor(auth), tx);
-      else await releaseReservations(entityType, id, actor(auth), tx);
+      else {
+        await releaseReservations(entityType, id, actor(auth), tx);
+        // Manual lines hold no stock; releasing marks every line released with the charge.
+        const stored = storedProductLines(operations);
+        if (stored) nextOperations.productLines = stored.map((line) => ({ ...line, status: "released" as const }));
+      }
       nextOperations.productsStage = stage;
     }
     if (change.action !== "consume") {
@@ -33490,9 +33642,78 @@ async function changeWorkspaceBookingProducts(reference: BookingOperationsRefere
       entityType, entityId: id, type: `booking_products_${stage}`,
       title: stage === "reserved" ? "تم حجز منتجات الحجز" : stage === "consumed" ? "تم صرف منتجات الحجز" : "تم تحرير حجز المنتجات",
       actorId: by.id ?? null, actorName: by.name ?? "النظام",
-      metadata: { before: total, total: nextTotal, productCharges, ...(change.action === "reserve" ? { count: change.items.length } : {}) },
+      metadata: { before: total, total: nextTotal, productCharges, ...(planned ? { count: planned.lines.length, manual: planned.lines.filter((line) => line.kind === "manual").length } : {}) },
     });
     return { stage, total: nextTotal, productCharges };
+  });
+}
+
+/**
+ * Saves the notes of ONE product line under the booking row lock. Stock,
+ * prices and the booking total are never touched, so notes stay editable after
+ * the materials were issued. A booking saved before lines existed gets its
+ * lines written from its live reservations first (same quantities and prices).
+ */
+async function changeWorkspaceBookingProductNote(reference: BookingOperationsReference, auth: AdminUser, input: z.infer<typeof BookingProductNoteSchema>) {
+  const { source, entityType, id } = reference;
+  return db.transaction(async (tx) => {
+    const [row] = source === "kosha"
+      ? await tx.select().from(koshaBookingsTable).where(and(eq(koshaBookingsTable.id, id), sql`${koshaBookingsTable.archivedAt} is null`)).for("update")
+      : await tx.select().from(serviceOrdersTable).where(and(eq(serviceOrdersTable.id, id), sql`${serviceOrdersTable.archivedAt} is null`)).for("update");
+    if (!row) throw new CheckoutError("الحجز غير موجود أو مؤرشف", 404);
+    if (["cancelled", "canceled"].includes(row.status))
+      throw new CheckoutError("لا يمكن تعديل منتجات حجز ملغي", 409);
+    const details = (("bookingDetails" in row ? row.bookingDetails : row.customFields) ?? {}) as Record<string, any>;
+    const operations = bookingOperationsState(details);
+    const live = { ...reference, row, details, operations, customerName: row.customerName };
+    let lines: BookingProductLineRecord[] | null = storedProductLines(operations);
+    if (!lines) {
+      const meta = (operations.productMeta ?? {}) as Record<string, any>;
+      const held = await tx.execute<{ product_id: number; variant_id: number | null; quantity: string; warehouse_id: number | null; product_price: string | null }>(sql`
+        SELECT r.product_id, r.variant_id, r.quantity::text AS quantity, r.warehouse_id, p.price::text AS product_price
+        FROM stock_reservations r JOIN products p ON p.id = r.product_id
+        WHERE r.source_type = ${entityType} AND r.source_id = ${id} AND r.status <> 'released'
+        ORDER BY r.id DESC
+      `);
+      // Same order as the products tab shows a legacy booking (newest reservation first), so rows never jump.
+      const byKey = new Map<string, BookingProductLineRecord>();
+      for (const held_row of held.rows) {
+        const productId = Number(held_row.product_id);
+        const variantId = held_row.variant_id == null ? null : Number(held_row.variant_id);
+        const key = productLineKey(productId, variantId);
+        const previous = byKey.get(key);
+        if (previous) { previous.quantity += Number(held_row.quantity) || 0; continue; }
+        const line = meta[key] ?? {};
+        byKey.set(key, {
+          lineId: legacyProductLineId(productId, variantId), kind: "catalog", productId, variantId,
+          name: null, imageUrl: null, category: null, color: null, size: null,
+          quantity: Number(held_row.quantity) || 0,
+          unitPrice: money(line.unitPrice ?? held_row.product_price ?? 0), discount: money(line.discount ?? 0),
+          warehouseId: line.warehouseId ?? held_row.warehouse_id ?? null,
+          customerNote: null, internalNote: normalizeProductLineNote(line.note), noteOnSticker: false, savedProductId: null,
+        });
+      }
+      lines = [...byKey.values()];
+    }
+    const index = lines.findIndex((line) => line.lineId === input.lineId && line.status !== "released");
+    if (index < 0) throw new CheckoutError("سطر المنتج لم يعد موجوداً في الحجز؛ حدّث الصفحة", 404);
+    const before = lines[index];
+    const next: BookingProductLineRecord = {
+      ...before,
+      ...(input.customerNote !== undefined ? { customerNote: normalizeProductLineNote(input.customerNote) } : {}),
+      ...(input.internalNote !== undefined ? { internalNote: normalizeProductLineNote(input.internalNote) } : {}),
+      ...(input.noteOnSticker !== undefined ? { noteOnSticker: input.noteOnSticker } : {}),
+    };
+    const nextLines = lines.map((line, lineIndex) => (lineIndex === index ? next : line));
+    await saveBookingOperations(live, { ...operations, productLines: nextLines }, tx);
+    const by = erpActorFromAdmin(auth);
+    await tx.insert(entityTimelineTable).values({
+      entityType, entityId: id, type: "booking_product_note",
+      title: "تم تعديل ملاحظات منتج الحجز",
+      actorId: by.id ?? null, actorName: by.name ?? "النظام",
+      metadata: { lineId: next.lineId, kind: next.kind, productId: next.productId, customerNote: Boolean(next.customerNote), internalNote: Boolean(next.internalNote), noteOnSticker: next.noteOnSticker },
+    });
+    return { lineId: next.lineId, customerNote: next.customerNote, internalNote: next.internalNote, noteOnSticker: next.noteOnSticker };
   });
 }
 
@@ -34936,6 +35157,7 @@ async function handleBookingOperations(
           return new Map(data.map((item: any) => [Number(item.id), { available: Number(item.available ?? 0), reserved: Number(item.reserved ?? 0), isAsset: Boolean(item.isAsset), trackingMode: String(item.trackingMode) }]));
         },
         operationalAssets: () => bookingOperationAssets(reference) as Promise<any[]>,
+        bookingProducts: () => bookingOperationProducts(reference) as Promise<any[]>,
         timeline: (type, title, body, metadata) => addEntityTimeline({ entityType: reference.entityType, entityId: reference.id, type, title, body: body ?? null, actor: actor(auth), metadata }),
       },
     );
@@ -35163,10 +35385,12 @@ async function handleBookingOperations(
       if (sharePhotos || req.nextUrl.searchParams.get("images") === "1") {
         // photos=1 (share dialog) offers only products still held for the booking;
         // images=1 (products table) pictures every line, released ones included.
-        const pictured = sharePhotos ? items.filter((item: any) => item.status !== "released") : items;
+        const pictured = (sharePhotos ? items.filter((item: any) => item.status !== "released") : items)
+          .filter((item: any) => item.productId != null);
         const photos = await bookingServiceProductPhotos({}, pictured);
         const byProduct = new Map(photos.map(photo => [photo.productId, photo.imageUrl]));
-        visibleItems = items.map((item: any) => ({ ...item, imageUrl: byProduct.get(item.productId) ?? null }));
+        // A manual line keeps the picture uploaded with it.
+        visibleItems = items.map((item: any) => ({ ...item, imageUrl: item.kind === "manual" ? item.imageUrl ?? null : byProduct.get(item.productId) ?? null }));
       }
       const subtotal = money(items.filter((item: any) => item.status !== "released")
         .reduce((sum: number, item: any) => sum + item.total, 0));
@@ -35188,6 +35412,12 @@ async function handleBookingOperations(
         const parsed = BookingProductLinesSchema.safeParse(raw);
         if (!parsed.success) return validationError("booking-operations.products", parsed);
         change = { action: "reserve", items: parsed.data.items };
+      } else if (raw?.action === "notes") {
+        const parsed = BookingProductNoteSchema.safeParse(raw);
+        if (!parsed.success) return validationError("booking-operations.products.notes", parsed);
+        const saved = await changeWorkspaceBookingProductNote(reference, auth, parsed.data);
+        void logAdminActivity(req, "booking_product_note", reference.entityType, reference.id, { lineId: saved.lineId });
+        return json({ ok: true, ...saved });
       } else if (raw?.action === "consume" || raw?.action === "release") {
         change = { action: raw.action };
       } else {

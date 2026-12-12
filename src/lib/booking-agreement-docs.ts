@@ -29,6 +29,8 @@ export type AgreementSnapshot = {
     unitPrice?: string; specs: string | null; customerNote: string | null; internalNote?: string | null; showPriceInPdf?: boolean;
     operational?: { prepared: number; loaded: number; returned: number; damaged: number; missing: number } | null;
   }>;
+  /** Lines of the booking's products tab. Customer copies never carry `internalNote`. */
+  products?: Array<{ name: string; variant: string | null; quantity: number; customerNote: string | null; internalNote?: string | null; imageUrl: string | null; manual: boolean; code?: string | null }>;
   design?: { specs?: Record<string, string>; images?: Record<string, string[]> };
   terms?: string[];
   installationDetails?: string | null;
@@ -151,6 +153,25 @@ function componentTableBlocks(snapshot: AgreementSnapshot, font: string, columns
   return blocks;
 }
 
+type ProductRow = NonNullable<AgreementSnapshot["products"]>[number];
+type ProductColumn = { head: string; width?: string; cell: (product: ProductRow) => string };
+
+/** The products tab (store and manual lines). Older snapshots have none: no section. */
+function productTableBlocks(snapshot: AgreementSnapshot, font: string, columns: ProductColumn[], rowsPerBlock: number, title: string) {
+  const list = snapshot.products ?? [];
+  const blocks: string[] = [];
+  for (let start = 0; start < list.length; start += rowsPerBlock) {
+    const chunk = list.slice(start, start + rowsPerBlock);
+    const head = `<tr style="background:${NAVY};color:#fff">${columns.map((column) => `<th style="padding:6px;font-weight:700;text-align:right;${column.width ? `width:${column.width};` : ""}border:1px solid ${NAVY}">${escapeHtml(column.head)}</th>`).join("")}</tr>`;
+    const body = chunk.map((product, offset) => `<tr style="background:${(start + offset) % 2 ? SOFT : "#fff"}">${columns.map((column) => `<td style="padding:5px 6px;border:1px solid ${LINE};vertical-align:middle">${column.cell(product)}</td>`).join("")}</tr>`).join("");
+    blocks.push(shell(font, `${start === 0 ? sectionTitle(title) : `<div style="font-size:10px;color:${MUTED};margin-bottom:4px">${escapeHtml(title)} — تابع</div>`}<table style="width:100%;border-collapse:collapse;font-size:11px">${head}${body}</table>`));
+  }
+  return blocks;
+}
+const productThumb = (product: ProductRow, size = 44) =>
+  img(product.imageUrl, `width:${size}px;height:${size}px;object-fit:cover;border-radius:6px;display:block`, product.name) || `<div style="width:${size}px;height:${size}px;border-radius:6px;background:${SOFT};border:1px dashed ${LINE}"></div>`;
+const noteLines = (...values: Array<string | null | undefined>) => values.filter(Boolean).map((value) => `<div style="white-space:pre-wrap">${escapeHtml(value)}</div>`).join("") || "—";
+
 const thumb = (component: AgreementSnapshot["components"][number], size = 48) =>
   img(component.imageUrl, `width:${size}px;height:${size}px;object-fit:cover;border-radius:6px;display:block`, component.name) || `<div style="width:${size}px;height:${size}px;border-radius:6px;background:${SOFT};border:1px dashed ${LINE}"></div>`;
 const nameCell = (component: AgreementSnapshot["components"][number]) =>
@@ -219,6 +240,13 @@ export function agreementBlocks(snapshot: AgreementSnapshot, options: AgreementD
       { head: "المواصفات والملاحظات", cell: (component) => [component.specs, component.customerNote].filter(Boolean).map((value) => escapeHtml(value)).join("<br>") || "—" },
       ...(snapshot.components.some((component) => component.showPriceInPdf && Number(component.unitPrice)) ? [{ head: "السعر", width: "78px", cell: (component: AgreementSnapshot["components"][number]) => (component.showPriceInPdf && Number(component.unitPrice) ? num(money(Number(component.unitPrice) * component.quantity)) : "—") }] : []),
     ], 9, "مكونات وتجهيزات الحجز"));
+    blocks.push(...productTableBlocks(snapshot, font, [
+      { head: "الصورة", width: "56px", cell: (product) => productThumb(product) },
+      { head: "المنتج", cell: (product) => `<b>${escapeHtml(product.name)}</b>` },
+      { head: "اللون / القياس", width: "96px", cell: (product) => (product.variant ? escapeHtml(product.variant) : "—") },
+      { head: "العدد", width: "44px", cell: (product) => num(product.quantity) },
+      { head: "ملاحظات", cell: (product) => noteLines(product.customerNote) },
+    ], 10, "منتجات الحجز"));
     blocks.push(financeBlock(snapshot, font), termsBlock(snapshot, font), signatureBlock(snapshot, options, font));
   } else if (snapshot.docType === "crew") {
     const specs = snapshot.design?.specs ?? {};
@@ -237,6 +265,14 @@ export function agreementBlocks(snapshot: AgreementSnapshot, options: AgreementD
       { head: "جُهّز", width: "38px", cell: () => box },
       { head: "رُكّب", width: "38px", cell: () => box },
     ], 10, "قائمة القطع المطلوبة"));
+    blocks.push(...productTableBlocks(snapshot, font, [
+      { head: "الصورة", width: "50px", cell: (product) => productThumb(product, 40) },
+      { head: "المنتج", cell: (product) => `<b>${escapeHtml(product.name)}</b>${product.manual ? `<div style="font-size:9.5px;color:${MUTED}">إضافة يدوية · غير مرتبط بالمخزون</div>` : ""}` },
+      { head: "اللون / القياس", width: "90px", cell: (product) => (product.variant ? escapeHtml(product.variant) : "—") },
+      { head: "العدد", width: "42px", cell: (product) => num(product.quantity) },
+      { head: "ملاحظات الزبون والكادر", cell: (product) => noteLines(product.customerNote, product.internalNote) },
+      { head: "جُهّز", width: "38px", cell: () => box },
+    ], 10, "منتجات الحجز"));
     const instructions = [specs.installationInstructions, snapshot.installationDetails].filter(Boolean).join("\n");
     if (instructions) blocks.push(shell(font, `${sectionTitle("تعليمات التركيب")}<div style="white-space:pre-wrap;padding:8px 10px;background:${SOFT};border-radius:8px">${escapeHtml(instructions)}</div>`));
     blocks.push(checklistBlock("قائمة التجهيز", ["مطابقة القطع مع القائمة", "فحص الإضاءة والكهرباء", "تحميل القطع وتثبيتها بالسيارة", "تجهيز أدوات التركيب", "تصوير القطع قبل التحميل", "استلام مفتاح القاعة / التنسيق مع المسؤول"], font));
@@ -260,6 +296,14 @@ export function agreementBlocks(snapshot: AgreementSnapshot, options: AgreementD
       { head: "المفقود", width: "40px", cell: (component) => op(component, "missing") },
       { head: "الرمز", width: "112px", cell: (component) => (component.code && options.barcodes?.[component.code] ? `<div style="height:26px;overflow:hidden">${options.barcodes[component.code]}</div>${num(component.code)}` : component.code ? num(component.code) : "—") },
     ], 11, "القطع والكميات"));
+    blocks.push(...productTableBlocks(snapshot, font, [
+      { head: "المنتج", cell: (product) => `<b>${escapeHtml(product.name)}</b>${product.variant ? `<div style="font-size:9.5px;color:${MUTED}">${escapeHtml(product.variant)}</div>` : ""}${product.manual ? `<div style="font-size:9.5px;color:${MUTED}">إضافة يدوية · غير مرتبط بالمخزون</div>` : ""}` },
+      { head: "المطلوب", width: "46px", cell: (product) => num(product.quantity) },
+      { head: "الرمز", width: "100px", cell: (product) => (product.code ? num(product.code) : "—") },
+      { head: "ملاحظات", cell: (product) => noteLines(product.customerNote, product.internalNote) },
+      { head: "جُهّز", width: "38px", cell: () => box },
+      { head: "حُمّل", width: "38px", cell: () => box },
+    ], 11, "منتجات الحجز"));
     blocks.push(shell(font, `${sectionTitle("التواقيع")}<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px">${["موظف المخزن — التحميل", "السائق — الاستلام", "موظف المخزن — الإرجاع", "مسؤول الكوشات — المطابقة"].map((label) => `<div style="border:1px solid ${LINE};border-radius:8px;padding:8px;min-height:74px"><div style="font-size:10px;color:${MUTED}">${escapeHtml(label)}</div><div style="height:38px"></div><div style="border-top:1px dotted #999;font-size:9px;color:${MUTED}">الاسم / التوقيع / الوقت</div></div>`).join("")}</div>`));
   }
   return blocks.filter((block): block is string => Boolean(block));

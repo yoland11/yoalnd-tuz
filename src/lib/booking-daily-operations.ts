@@ -132,7 +132,14 @@ export function projectDailyBooking(fact: DailyBookingFact, now = new Date()) {
     if (["ready", "completed"].includes(status)) prepared++;
     if (["damaged", "lost"].includes(status)) problems++;
   }
-  const total = fact.products.length + assets.size + manual.length;
+  // Manual product lines (no stock) are prepared like products; same evidence path as the checklist.
+  const manualLines = array(ops.productLines).filter((line) => line?.kind === "manual" && line?.status !== "released" && String(line?.lineId ?? "").trim());
+  for (const line of manualLines) {
+    const status = meta[`line:${String(line.lineId).trim()}`]?.prep?.status;
+    if (["ready", "completed"].includes(status)) prepared++;
+    if (["damaged", "lost"].includes(status)) problems++;
+  }
+  const total = fact.products.length + assets.size + manual.length + manualLines.length;
   const staffIds = dailyAssignedStaffIds(fact);
   const stage = String(fact.execution?.stage || ops.bookingStage || fact.status).toLowerCase();
   const closed = [stage, String(fact.status).toLowerCase()].some(s => ["completed","delivered","closed","cancelled","canceled"].includes(s));

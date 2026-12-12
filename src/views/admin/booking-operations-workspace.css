@@ -63,8 +63,9 @@
 .ajn-op-staff-picker label > svg { color: var(--op-rose); opacity: 0; }
 .ajn-op-staff-picker label.is-selected > svg { opacity: 1; }
 .ajn-op-dialog-actions { gap: .45rem; }
-.ajn-op-primary { border-color: transparent !important; background: var(--op-rose) !important; color: #fff !important; }
-.ajn-op-primary:hover { background: color-mix(in srgb, var(--op-rose) 88%, #000) !important; }
+/* Dialogs render in a portal outside .ajn-booking-operations, where the --op-* tokens are not defined: keep a fallback. */
+.ajn-op-primary { border-color: transparent !important; background: var(--op-rose, #9d4667) !important; color: #fff !important; }
+.ajn-op-primary:hover { background: color-mix(in srgb, var(--op-rose, #9d4667) 88%, #000) !important; }
 
 .ajn-op-status { display: inline-flex; width: fit-content; align-items: center; min-height: 1.45rem; padding: .15rem .48rem; border: 1px solid; border-radius: 999px; font-size: .61rem; font-weight: 750; white-space: nowrap; }
 .ajn-op-status.is-success { border-color: rgba(72, 161, 120, .36); background: rgba(72, 161, 120, .11); color: #2c8a61; }
@@ -178,6 +179,23 @@
 .ajn-op-product-cell { display: flex; min-width: 13rem; align-items: center; gap: .6rem; }
 .ajn-op-product-cell > span { min-width: 0; }
 .ajn-op-products-table .ajn-op-thumb { width: 2.9rem; height: 2.9rem; }
+/* Product lines: manual tag, note preview (two lines, full text in its dialog), link mode */
+.ajn-op-line-tags { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: .22rem; }
+.ajn-op-line-tag { display: inline-flex; align-items: center; min-height: 1.2rem; padding: .05rem .45rem; border: 1px solid color-mix(in srgb, var(--op-champagne) 45%, var(--op-border)); border-radius: 999px; background: color-mix(in srgb, var(--op-champagne) 12%, transparent); color: color-mix(in srgb, var(--op-champagne) 70%, var(--op-ink)); font-size: .56rem; font-weight: 750; white-space: nowrap; }
+.ajn-op-line-tag.is-quiet { border-color: var(--op-border); background: var(--op-elevated); color: var(--op-muted); }
+.ajn-op-line-note { display: flex; width: 100%; max-width: 17rem; align-items: flex-start; gap: .3rem; margin-top: .32rem; padding: .24rem .45rem; border: 1px dashed var(--op-border); border-radius: .45rem; background: var(--op-elevated); color: var(--op-ink); font: inherit; font-size: .6rem; line-height: 1.55; text-align: right; cursor: pointer; transition: border-color 160ms ease, transform 160ms cubic-bezier(.23, 1, .32, 1); }
+.ajn-op-line-note svg { width: .8rem; height: .8rem; margin-top: .14rem; color: var(--op-rose); }
+.ajn-op-line-note > span { display: -webkit-box; min-width: 0; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: pre-line; overflow-wrap: anywhere; }
+.ajn-op-line-note small { color: var(--op-muted); font-size: .56rem; font-weight: 750; }
+.ajn-op-line-note:active { transform: scale(.98); }
+.ajn-op-line-note:focus-visible { outline: 2px solid var(--op-rose); outline-offset: 2px; }
+@media (hover: hover) and (pointer: fine) { .ajn-op-line-note:hover { border-color: var(--op-rose); } }
+.ajn-op-muted { color: var(--op-muted); }
+.ajn-op-products-table tr.is-linking td { background: var(--op-rose-soft); }
+.ajn-op-link-banner { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; margin: 0 .75rem .6rem; padding: .55rem .7rem; border: 1px solid color-mix(in srgb, var(--op-rose) 35%, var(--op-border)); border-radius: .6rem; background: var(--op-rose-soft); color: var(--op-ink); font-size: .72rem; line-height: 1.6; }
+.ajn-op-link-banner > svg { color: var(--op-rose); }
+.ajn-op-link-banner p { flex: 1 1 16rem; margin: 0; }
+.ajn-op-draft-hint { margin: .55rem .75rem 0; color: var(--op-muted); font-size: .68rem; }
 .ajn-op-table-wrap { width: 100%; overflow-x: auto; }
 .ajn-op-table { width: 100%; min-width: 58rem; border-collapse: collapse; }
 .ajn-op-table th,
@@ -423,7 +441,7 @@
 .ajn-op-header-actions { justify-content: end; }
 .ajn-op-header-actions > button,
 .ajn-op-header-actions > a { min-height: 2.4rem; }
-.ajn-op-primary { background: var(--op-rose) !important; }
+.ajn-op-primary { background: var(--op-rose, #9d4667) !important; }
 .ajn-op-primary:hover { background: #853955 !important; box-shadow: 0 5px 12px rgba(157, 70, 103, .2); transform: translateY(-1px); }
 
 .ajn-op-financial-cards { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: .65rem; }

@@ -40,7 +40,8 @@ export type BookingInvoiceInput = {
   /** The booked service's name, for bookings saved before the booking centre. */
   serviceName?: string | null;
   serviceItems?: Array<{ id: number | string; productName: string; unit?: string | null; quantity: number; unitPrice: number; discount: number }>;
-  products?: Array<{ id: number | string; productName: string; variantLabel?: string | null; color?: string | null; category?: string | null; quantity: number; unitPrice: number; discount: number; status?: string | null }>;
+  /** Products-tab lines (store and manual). Only `customerNote` may reach the customer; `internalNote` is never read here. */
+  products?: Array<{ id: number | string; lineId?: string | null; productName: string; variantLabel?: string | null; color?: string | null; size?: string | null; category?: string | null; quantity: number; unitPrice: number; discount: number; status?: string | null; customerNote?: string | null }>;
   assets?: Array<{ productId: number; name: string; assetCode?: string | null; serialNumber?: string | null; category?: string | null; quantity: number }>;
 };
 
@@ -87,11 +88,12 @@ export const lineTotal = (row: Pick<BookingInvoiceLine, "included" | "price" | "
 /** Store products held for the booking from its workspace (released lines are no longer part of it). */
 export function bookingProductInvoiceLines(products: NonNullable<BookingInvoiceInput["products"]>): BookingInvoiceLine[] {
   return products.filter((item) => item.status !== "released").map((item) => ({
-    id: `product-${item.id}`,
+    // Several lines may share one product, so the line id keeps rows apart.
+    id: `product-${str(item.lineId) || item.id}`,
     group: INVOICE_GROUPS.products,
     productNameAr: str(item.productName) || "منتج",
     category: str(item.category) || "منتج",
-    description: str(item.variantLabel),
+    description: [str(item.variantLabel) || [str(item.color), str(item.size)].filter(Boolean).join(" / "), str(item.customerNote)].filter(Boolean).join(" · "),
     selectedColor: str(item.color) || null,
     quantity: Math.max(1, num(item.quantity) || 1),
     price: round2(Math.max(0, num(item.unitPrice))),

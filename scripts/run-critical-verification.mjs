@@ -78,6 +78,7 @@ const steps = [
   ["Product details analytics", "pnpm", ["run", "test:product-insights"]],
   ["Work command center", "pnpm", ["run", "test:work-commands"]],
   ["Booking products shared stock", "pnpm", ["run", "test:booking-stock"]],
+  ["Booking product lines: notes, manual products, one reservation per product, customer-safe documents", "pnpm", ["run", "test:booking-product-lines"]],
   ["Booking payments reach the cash box", "pnpm", ["run", "test:booking-cashbox"]],
   ["Services added to a saved booking", "pnpm", ["run", "test:booking-add-services"]],
   ["Booking invoice lists every part of the booking", "pnpm", ["run", "test:booking-invoice-lines"]],

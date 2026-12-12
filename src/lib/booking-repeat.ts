@@ -53,6 +53,11 @@ export function normalizeRepeatedBookingDetails(input:unknown):RepeatDetails{
       }
       operations.productMeta=meta;
     }
+    if(original.productLines!=null){
+      if(!Array.isArray(original.productLines)||original.productLines.some((item:unknown)=>!isObject(item)))return invalid();
+      // Agreed lines and their notes; the new booking reserves stock only when it is saved.
+      operations.productLines=original.productLines.filter((item:Details)=>item.status!=="released").map((item:Details)=>pick(item,["lineId","kind","productId","variantId","name","imageUrl","category","color","size","quantity","unitPrice","discount","warehouseId","customerNote","internalNote","noteOnSticker","savedProductId"]));
+    }
     if(original.manualPrepItems!=null){
       if(!Array.isArray(original.manualPrepItems)||original.manualPrepItems.some((item:unknown)=>!isObject(item)))return invalid();
       operations.manualPrepItems=original.manualPrepItems.map((item:Details)=>pick(item,["id","name","source","quantity","department","infoOnly","note","productId","sku"]));

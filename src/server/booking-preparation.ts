@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import { createHash, randomUUID } from "node:crypto";
 import { db } from "@workspace/db";
 import {normalizeQuantityLine} from "../lib/quantity-assets";
+import { productLineKey, storedProductLines } from "../lib/booking-product-lines";
 import type { PreparationDraftItem } from "./preparation-requests";
 
 /**
@@ -91,6 +92,13 @@ export type PreparationItem = {
   priority: PreparationPriority;
   deadline: string | null;
   note: string | null;
+  /** Notes typed on the booking's product lines (preparation is internal: both are shown). */
+  customerNote?: string | null;
+  internalNote?: string | null;
+  /** A manual product line of the booking: no stock, no reservation («غير مرتبط بالمخزون»). */
+  unlinked?: boolean;
+  /** Manual booking products only: the picture saved on the booking line. */
+  imageUrl?: string | null;
   purchaseRequested: boolean;
   evidenceCount: number;
 };
@@ -214,6 +222,13 @@ export async function getBookingPreparationSummary(
   if (!bookingRow) return null;
   const ops = ((bookingRow.details ?? {}).bookingOperations ?? {}) as Record<string, any>;
   const productMeta = (ops.productMeta ?? {}) as Record<string, any>;
+  // Product lines carry their own notes; several lines of one product share one reservation.
+  const productLines = (storedProductLines(ops) ?? []).filter((line) => line.status !== "released");
+  const lineNotes = (key: string) => {
+    const lines = productLines.filter((line) => line.kind === "catalog" && productLineKey(Number(line.productId), line.variantId) === key);
+    const join = (values: Array<string | null>) => values.filter(Boolean).join("\n") || null;
+    return { customerNote: join(lines.map((line) => line.customerNote)), internalNote: join(lines.map((line) => line.internalNote)) };
+  };
 
   const rows = (
     await executor.execute(sql`
@@ -260,10 +275,45 @@ export async function getBookingPreparationSummary(
       priority: prep.priority,
       deadline: prep.deadline,
       note: prep.note,
+      ...lineNotes(key),
       purchaseRequested: prep.purchaseRequested,
       evidenceCount: Array.isArray(productMeta?.[key]?.prep?.evidence) ? productMeta[key].prep.evidence.length : 0,
     };
   });
+
+  // Manual product lines (إضافة يدوية): prepared like any product, never reserved.
+  for (const line of productLines) {
+    if (line.kind !== "manual") continue;
+    const key = `line:${line.lineId}`;
+    const prep = readPrep(productMeta, key);
+    items.push({
+      key,
+      reservationId: null,
+      kind: "product",
+      unlinked: true,
+      productId: null,
+      name: String(line.name ?? "منتج يدوي"),
+      sku: null,
+      department: classifyDepartment(line.category, line.name),
+      required: Math.max(1, num(line.quantity)),
+      totalStock: 0,
+      reservedByOthers: 0,
+      available: 0,
+      shortfall: 0,
+      status: (["ready", "preparing", "completed", "damaged", "lost"].includes(String(prep.prepStatus)) ? prep.prepStatus : "preparing") as PreparationStatus,
+      preparationState: prep.prepStatus,
+      assigneeId: prep.assigneeId,
+      assigneeName: prep.assigneeName,
+      priority: prep.priority,
+      deadline: prep.deadline,
+      note: prep.note,
+      customerNote: line.customerNote,
+      internalNote: line.internalNote,
+      imageUrl: line.imageUrl,
+      purchaseRequested: prep.purchaseRequested,
+      evidenceCount: Array.isArray(productMeta?.[key]?.prep?.evidence) ? productMeta[key].prep.evidence.length : 0,
+    });
+  }
 
   // Linked assets (equipment) become preparation items too — availability is the
   // asset itself; status follows its lifecycle stage.

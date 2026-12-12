@@ -56,6 +56,10 @@ import {
   MessageCircle,
   PackageCheck,
   PackageOpen,
+  PackagePlus,
+  Copy,
+  Link2,
+  StickyNote,
   Pencil,
   Percent,
   Plus,
@@ -122,7 +126,8 @@ import { printStandaloneDocument } from "@/lib/pdf";
 type TransportValue = { mode: "ajn" | "customer" | null; fee: number; vehicleId: number | null; driverId: number | null; note: string | null; inTotal?: boolean };
 type DispatchVehicle = { id: number; name: string; plateNumber?: string | null };
 type GroupAttendee = { id: string; name: string; phone: string | null; amount: number; note: string | null; receiptNo: string; collected?: boolean; financialTxId?: number | null; postedAt?: string | null; createdByName?: string; createdAt: string };
-import { BookingThermalPrintAction } from "@/components/booking-thermal-print";
+import { BookingProductStickerDialog, BookingThermalPrintAction } from "@/components/booking-thermal-print";
+import { ImageGroup } from "@/components/booking-details/shared";
 import { useBookingThermalReceiptPrint } from "@/components/booking-thermal-receipt";
 import { AccountSummaryCard, PAYMENT_STATUS_LABELS, effectivePaymentStatus } from "./payment-collection";
 import { CustomerFinancialSummary } from "./customer-financial-summary";
@@ -170,23 +175,34 @@ type OverviewData = {
   recentActivity: TimelineRow[];
 };
 
+/** One products-tab line: a store product (stock) or a manual line (no stock, «إضافة يدوية»). */
 type ProductLine = {
   id: number;
+  lineId?: string;
+  kind?: "catalog" | "manual";
+  linked?: boolean;
   imageUrl?: string | null;
-  productId: number;
+  productId: number | null;
   variantId: number | null;
   productName: string;
   variantLabel: string | null;
   color: string | null;
+  size?: string | null;
   quantity: number;
   unitPrice: number;
   discount: number;
   total: number;
   warehouseId?: number | null;
   note?: string | null;
+  /** May appear on customer documents (agreement, invoice, sticker on request). */
+  customerNote?: string | null;
+  /** Staff only; never on customer documents. */
+  internalNote?: string | null;
+  noteOnSticker?: boolean;
+  savedProductId?: number | null;
   status: string;
-  available: number;
-  reserved: number;
+  available: number | null;
+  reserved: number | null;
   barcode?: string | null;
   category?: string | null;
   /** Set when the product draws on another product's stock. */
@@ -708,7 +724,7 @@ export function BookingOperationsWorkspace({ booking, onEdit, onAddServices }: {
     <div className="ajn-op-workspace-grid"><main><Tabs dir="rtl" value={tab} onValueChange={changeTab} className="ajn-op-tabs">
       <div className="ajn-op-tabs-bar"><TabsList>{TAB_LABELS.filter(([value]) => PRIMARY_TABS.has(value) || value === tab).map(([value, label, Icon]) => <TabsTrigger key={value} value={value}><Icon /> {label}{overview.data && value in overview.data.counts && <em>{(overview.data.counts as any)[value]}</em>}</TabsTrigger>)}</TabsList><DropdownMenu dir="rtl"><DropdownMenuTrigger asChild><Button variant="ghost" className="ajn-op-tabs-more"><MoreHorizontal /> المزيد</Button></DropdownMenuTrigger><DropdownMenuContent align="end" className="ajn-op-more-menu">{TAB_LABELS.filter(([value]) => !PRIMARY_TABS.has(value)).map(([value, label, Icon]) => <DropdownMenuItem key={value} onSelect={() => changeTab(value)}><Icon /> {label}{overview.data && value in overview.data.counts && <em>{(overview.data.counts as any)[value]}</em>}</DropdownMenuItem>)}</DropdownMenuContent></DropdownMenu></div>
       <TabsContent value="overview"><OperationsSummary data={overview.data} booking={booking} onTab={changeTab} readiness={readinessQuery.isError ? undefined : readinessQuery.data} /><OverviewTab data={overview.data} loading={overview.isLoading} error={overview.error} booking={booking} onTab={changeTab} readiness={readinessQuery.data} readinessLoading={readinessQuery.isFetching} readinessError={readinessQuery.error} onReadinessRetry={()=>void readinessQuery.refetch()} /></TabsContent>
-      <TabsContent value="products"><ProductsTab base={base} queryKey={key} /></TabsContent>
+      <TabsContent value="products"><ProductsTab base={base} queryKey={key} booking={booking} /></TabsContent>
       <TabsContent value="assets"><AssetsTab base={base} queryKey={key} onSaved={()=>{void queryClient.invalidateQueries({queryKey:["admin","booking-workspace",booking.source,booking.id]});void queryClient.invalidateQueries({queryKey:["admin","booking-center"]});void queryClient.invalidateQueries({queryKey:["admin","enterprise","daily-operations"]});}} /></TabsContent>
       <TabsContent value="warehouse"><WarehouseTab base={base} queryKey={key} overview={overview.data} onStage={(stage, label) => setConfirm({ kind: "warehouse", stage, label })} /></TabsContent>
       <TabsContent value="depreciation"><DepreciationTab base={base} queryKey={key} /></TabsContent>
@@ -840,12 +856,132 @@ function ProductImagePreview({ image, onClose }: { image: { src: string; name: s
   </Dialog>;
 }
 
-function ProductsTab({ base, queryKey }: { base: string; queryKey: unknown[] }) {
+const newProductLineId = () => (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+  ? crypto.randomUUID()
+  : `n${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`);
+const isManualLine = (line: ProductLine) => line.kind === "manual" || line.productId == null;
+const productLineRowKey = (line: ProductLine, index: number) => line.lineId ?? `${line.productId}:${line.variantId ?? 0}:${line.id}:${index}`;
+const lineHasNotes = (line: ProductLine) => Boolean(line.customerNote?.trim() || line.internalNote?.trim());
+
+/** Payload of one line: a manual line carries its typed details, a catalog line its stock choice. */
+function productLinePayload(line: ProductLine) {
+  const notes = { customerNote: line.customerNote ?? null, internalNote: line.internalNote ?? null, noteOnSticker: Boolean(line.noteOnSticker) };
+  return isManualLine(line)
+    ? { lineId: line.lineId ?? null, kind: "manual" as const, name: line.productName, imageUrl: line.imageUrl ?? null, category: line.category ?? null, color: line.color ?? null, size: line.size ?? null, quantity: line.quantity, unitPrice: line.unitPrice, discount: line.discount, savedProductId: line.savedProductId ?? null, ...notes }
+    : { lineId: line.lineId ?? null, kind: "catalog" as const, productId: line.productId, variantId: line.variantId, quantity: line.quantity, unitPrice: line.unitPrice, discount: line.discount, warehouseId: line.warehouseId ?? null, ...notes };
+}
+
+type ManualProductForm = { name: string; image: string[]; category: string; color: string; size: string; quantity: string; unitPrice: string; discount: string; customerNote: string; internalNote: string; noteOnSticker: boolean; saveToCatalog: boolean };
+
+function manualFormFrom(line: ProductLine | null): ManualProductForm {
+  return {
+    name: line?.productName ?? "", image: line?.imageUrl ? [line.imageUrl] : [], category: line?.category ?? "", color: line?.color ?? "", size: line?.size ?? "",
+    quantity: String(line?.quantity ?? 1), unitPrice: String(line?.unitPrice ?? 0), discount: String(line?.discount ?? 0),
+    customerNote: line?.customerNote ?? "", internalNote: line?.internalNote ?? "", noteOnSticker: Boolean(line?.noteOnSticker), saveToCatalog: false,
+  };
+}
+
+/** «إضافة منتج يدوي»: a product or service for this booking only; it never touches stock. */
+function ManualProductDialog({ open, initial, onClose, onSubmit }: { open: boolean; initial: ProductLine | null; onClose: () => void; onSubmit: (line: ProductLine) => void }) {
+  const { toast } = useToast();
+  const [form, setForm] = useState<ManualProductForm>(() => manualFormFrom(initial));
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { if (open) setForm(manualFormFrom(initial)); }, [open, initial]);
+  const set = <K extends keyof ManualProductForm>(key: K, value: ManualProductForm[K]) => setForm((current) => ({ ...current, [key]: value }));
+  const quantity = Math.max(0, Number(form.quantity) || 0);
+  const unitPrice = Math.max(0, Number(form.unitPrice) || 0);
+  const discount = Math.max(0, Number(form.discount) || 0);
+  const total = workspaceProductLineAmount({ quantity, unitPrice, discount });
+  const alreadySaved = Boolean(initial?.savedProductId);
+  const valid = form.name.trim().length > 0 && quantity > 0;
+  const submit = async () => {
+    if (!valid || busy) return;
+    setBusy(true);
+    try {
+      let savedProductId = initial?.savedProductId ?? null;
+      // The catalog gets a product only when asked; the line itself stays unlinked from stock.
+      if (form.saveToCatalog && !savedProductId) {
+        const created = await adminFetch<{ id?: number }>("/products", { method: "POST", body: JSON.stringify({ name: form.name.trim(), nameAr: form.name.trim(), price: unitPrice, stock: 0, category: form.category.trim(), images: form.image.slice(0, 1) }) });
+        savedProductId = Number(created?.id) || null;
+        if (!savedProductId) throw new Error("لم يُرجع المتجر رقم المنتج الجديد");
+        toast({ title: "تم حفظ المنتج في كتالوج المتجر", description: "يبقى السطر غير مرتبط بالمخزون حتى تربطه بنفسك." });
+      }
+      onSubmit({
+        id: initial?.id ?? 0, lineId: initial?.lineId ?? newProductLineId(), kind: "manual", linked: false,
+        productId: null, variantId: null, productName: form.name.trim(), imageUrl: form.image[0] ?? null,
+        category: form.category.trim() || null, color: form.color.trim() || null, size: form.size.trim() || null,
+        variantLabel: [form.color.trim(), form.size.trim()].filter(Boolean).join(" / ") || null,
+        quantity, unitPrice, discount, total, warehouseId: null,
+        customerNote: form.customerNote.trim() || null, internalNote: form.internalNote.trim() || null, noteOnSticker: form.noteOnSticker,
+        savedProductId, status: initial?.status && initial.status !== "released" ? initial.status : "manual", available: null, reserved: null, barcode: null, variants: [],
+      });
+    } catch (error) {
+      toast({ title: "تعذر حفظ المنتج في كتالوج المتجر", description: apiErrorMessage(error), variant: "destructive" });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <Dialog open={open} onOpenChange={(next) => { if (!next && !busy) onClose(); }}>
+    <DialogContent dir="rtl" className="max-h-[92dvh] max-w-2xl overflow-y-auto">
+      <DialogHeader><DialogTitle>{initial ? "تعديل المنتج اليدوي" : "إضافة منتج يدوي"}</DialogTitle><DialogDescription>منتج أو خدمة لهذا الحجز فقط. يُحسب مبلغه في إجمالي الحجز، ولا يُحجز أو يُخصم من المخزون.</DialogDescription></DialogHeader>
+      <form className="grid gap-3 sm:grid-cols-2" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
+        <label className="space-y-1 text-xs font-bold sm:col-span-2">اسم المنتج أو الخدمة<Input autoFocus required maxLength={200} value={form.name} onChange={(event) => set("name", event.target.value)} placeholder="مثال: باقة ورد طبيعي للمدخل" /></label>
+        <div className="sm:col-span-2"><ImageGroup label="صورة المنتج" hint="اختيارية" urls={form.image} onChange={(next) => set("image", next.slice(-1))} folder="uploads/bookings/products" max={1} /></div>
+        <label className="space-y-1 text-xs font-bold">الفئة<Input maxLength={120} value={form.category} onChange={(event) => set("category", event.target.value)} placeholder="ورد، إضاءة، توزيعات…" /></label>
+        <label className="space-y-1 text-xs font-bold">اللون<Input maxLength={120} value={form.color} onChange={(event) => set("color", event.target.value)} /></label>
+        <label className="space-y-1 text-xs font-bold">القياس<Input maxLength={120} value={form.size} onChange={(event) => set("size", event.target.value)} /></label>
+        <label className="space-y-1 text-xs font-bold">الكمية<Input type="number" inputMode="decimal" min={0.001} step="any" required value={form.quantity} onChange={(event) => set("quantity", event.target.value)} /></label>
+        <label className="space-y-1 text-xs font-bold">سعر الوحدة<Input type="number" inputMode="decimal" min={0} step="any" value={form.unitPrice} onChange={(event) => set("unitPrice", event.target.value)} /></label>
+        <label className="space-y-1 text-xs font-bold">الخصم<Input type="number" inputMode="decimal" min={0} step="any" value={form.discount} onChange={(event) => set("discount", event.target.value)} /></label>
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/40 px-3 py-2 sm:col-span-2" aria-live="polite"><span className="text-xs font-bold text-muted-foreground">الإجمالي التلقائي</span><b className="text-base">{money(total)}</b></div>
+        <label className="space-y-1 text-xs font-bold sm:col-span-2">ملاحظات الزبون<span className="block text-[11px] font-normal text-muted-foreground">تظهر في اتفاقية الزبون وفاتورة الحجز.</span><Textarea rows={3} maxLength={2000} value={form.customerNote} onChange={(event) => set("customerNote", event.target.value)} /></label>
+        <label className="space-y-1 text-xs font-bold sm:col-span-2">ملاحظات داخلية<span className="block text-[11px] font-normal text-muted-foreground">للكادر والمستودع فقط؛ لا تظهر للزبون.</span><Textarea rows={3} maxLength={2000} value={form.internalNote} onChange={(event) => set("internalNote", event.target.value)} /></label>
+        <label className="flex items-center gap-2 text-sm sm:col-span-2"><input type="checkbox" className="h-4 w-4" checked={form.noteOnSticker} onChange={(event) => set("noteOnSticker", event.target.checked)} />اطبع ملاحظة الزبون على استيكر هذا المنتج</label>
+        <label className={`flex items-start gap-2 text-sm sm:col-span-2 ${alreadySaved ? "opacity-70" : ""}`}><input type="checkbox" className="mt-0.5 h-4 w-4" checked={alreadySaved || form.saveToCatalog} disabled={alreadySaved} onChange={(event) => set("saveToCatalog", event.target.checked)} /><span>حفظ المنتج في كتالوج المتجر<span className="block text-xs text-muted-foreground">{alreadySaved ? "محفوظ في الكتالوج مسبقاً." : "ينشئ منتجاً جديداً في المتجر بمخزون صفر. بدون هذا الخيار لا يُنشأ أي منتج."}</span></span></label>
+        <DialogFooter className="gap-2 sm:col-span-2"><Button type="button" variant="outline" onClick={onClose} disabled={busy}>إلغاء</Button><Button type="submit" className="ajn-op-primary" disabled={!valid || busy}>{busy ? <Loader2 className="animate-spin" /> : <Check />} {initial ? "حفظ التعديل" : "إضافة إلى الحجز"}</Button></DialogFooter>
+      </form>
+    </DialogContent>
+  </Dialog>;
+}
+
+/** View or edit the notes of one line: the customer note may reach customer papers, the internal one never does. */
+function ProductNotesDialog({ line, mode, busy, onMode, onClose, onSave }: { line: ProductLine | null; mode: "view" | "edit"; busy: boolean; onMode: (mode: "view" | "edit") => void; onClose: () => void; onSave: (notes: { customerNote: string | null; internalNote: string | null; noteOnSticker: boolean }) => void }) {
+  const [customerNote, setCustomerNote] = useState("");
+  const [internalNote, setInternalNote] = useState("");
+  const [noteOnSticker, setNoteOnSticker] = useState(false);
+  useEffect(() => {
+    setCustomerNote(line?.customerNote ?? "");
+    setInternalNote(line?.internalNote ?? "");
+    setNoteOnSticker(Boolean(line?.noteOnSticker));
+  }, [line, mode]);
+  const block = (title: string, hint: string, value: string | null | undefined) => <section className="space-y-1 rounded-lg border border-border p-3"><h3 className="text-sm font-bold">{title}</h3><p className="text-[11px] text-muted-foreground">{hint}</p>{value?.trim() ? <p className="whitespace-pre-wrap break-words text-sm leading-7">{value}</p> : <p className="text-sm text-muted-foreground">لا توجد ملاحظة.</p>}</section>;
+  return <Dialog open={line !== null} onOpenChange={(next) => { if (!next && !busy) onClose(); }}>
+    <DialogContent dir="rtl" className="max-h-[92dvh] max-w-lg overflow-y-auto">
+      <DialogHeader><DialogTitle>ملاحظات {line?.productName ?? "المنتج"}</DialogTitle><DialogDescription>الملاحظة تخص هذا السطر في هذا الحجز فقط، لا منتج المتجر.</DialogDescription></DialogHeader>
+      {mode === "view" ? <div className="space-y-3">
+        {block("ملاحظة الزبون", line?.noteOnSticker ? "تظهر في مستندات الزبون وتُطبع على الاستيكر." : "تظهر في مستندات الزبون.", line?.customerNote)}
+        {block("ملاحظة داخلية", "للكادر والمستودع فقط.", line?.internalNote)}
+        <DialogFooter className="gap-2"><Button type="button" variant="outline" onClick={onClose}>إغلاق</Button><Button type="button" className="ajn-op-primary" onClick={() => onMode("edit")}><Pencil /> تعديل الملاحظة</Button></DialogFooter>
+      </div> : <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); onSave({ customerNote: customerNote.trim() || null, internalNote: internalNote.trim() || null, noteOnSticker }); }}>
+        <label className="block space-y-1 text-xs font-bold">ملاحظة الزبون<span className="block text-[11px] font-normal text-muted-foreground">تظهر في اتفاقية الزبون وفاتورة الحجز.</span><Textarea autoFocus rows={4} maxLength={2000} value={customerNote} onChange={(event) => setCustomerNote(event.target.value)} /></label>
+        <label className="block space-y-1 text-xs font-bold">ملاحظة داخلية<span className="block text-[11px] font-normal text-muted-foreground">للكادر والمستودع فقط؛ لا تظهر للزبون.</span><Textarea rows={4} maxLength={2000} value={internalNote} onChange={(event) => setInternalNote(event.target.value)} /></label>
+        <label className="flex items-center gap-2 text-sm"><input type="checkbox" className="h-4 w-4" checked={noteOnSticker} onChange={(event) => setNoteOnSticker(event.target.checked)} />اطبع ملاحظة الزبون على استيكر هذا المنتج</label>
+        <DialogFooter className="gap-2"><Button type="button" variant="outline" onClick={onClose} disabled={busy}>إلغاء</Button><Button type="submit" className="ajn-op-primary" disabled={busy}>{busy ? <Loader2 className="animate-spin" /> : <Check />} حفظ الملاحظة</Button></DialogFooter>
+      </form>}
+    </DialogContent>
+  </Dialog>;
+}
+
+function ProductsTab({ base, queryKey, booking }: { base: string; queryKey: unknown[]; booking: BookingOperationsBooking }) {
   const queryClient = useQueryClient();
   const { toast } = useToast();
   const [search, setSearch] = useState("");
   const [draft, setDraft] = useState<ProductLine[] | null>(null);
   const [preview, setPreview] = useState<{ src: string; name: string } | null>(null);
+  const [manual, setManual] = useState<{ line: ProductLine | null } | null>(null);
+  const [notes, setNotes] = useState<{ lineId: string; mode: "view" | "edit" } | null>(null);
+  const [sticker, setSticker] = useState<ProductLine | null>(null);
+  const [linking, setLinking] = useState<string | null>(null);
   const products = useQuery<{ items: ProductLine[]; subtotal: number; stage: string; billing?: { total: number; charged: number | null; paid: number; remaining: number; originalBilling: boolean } }>({ queryKey: [...queryKey, "products"], queryFn: () => adminFetch(`${base}/products?images=1`) });
   const catalog = useQuery<{ data: CatalogItem[] }>({ queryKey: [...queryKey, "catalog", search], queryFn: () => adminFetch(`${base}/catalog?q=${encodeURIComponent(search)}`) });
   const warehouseOptions = useWarehouseOptions();
@@ -856,20 +992,22 @@ function ProductsTab({ base, queryKey }: { base: string; queryKey: unknown[] }) 
   const charge = billing?.charged;
   const nextTotal = draft && billing && charge != null && !billing.originalBilling
     ? bookingTotalWithProductCharge(billing.total, charge, subtotal) : null;
+  const notesLine = notes ? lines.find((line) => line.lineId === notes.lineId) ?? null : null;
+  const linkingLine = linking ? lines.find((line) => line.lineId === linking) ?? null : null;
   const refreshProductFinance = () => {
     setDraft(null);
     for (const key of [queryKey, ["admin", "booking-workspace"], ["admin", "booking-center"], ["admin", "customer-account"], ["admin", "statement"]])
       void queryClient.invalidateQueries({ queryKey: key });
   };
   const save = useMutation({
-    mutationFn: (products: ProductLine[]) => adminFetch(`${base}/products`, { method: "PUT", body: JSON.stringify({ items: products.map((line) => ({ productId: line.productId, variantId: line.variantId, quantity: line.quantity, unitPrice: line.unitPrice, discount: line.discount, warehouseId: line.warehouseId ?? null, note: line.note ?? null })) }) }),
+    mutationFn: (products: ProductLine[]) => adminFetch(`${base}/products`, { method: "PUT", body: JSON.stringify({ items: products.map(productLinePayload) }) }),
     onSuccess: () => {
       refreshProductFinance();
       toast({ title: "تم تحديث المنتجات وإجمالي الحجز" });
     },
     onError: (error, products) => {
       const shortage = error instanceof AjNApiError && error.status === 409
-        ? bookingStockShortageMessage(error.data, products)
+        ? bookingStockShortageMessage(error.data, products.filter((line) => !isManualLine(line)).map((line) => ({ ...line, productId: Number(line.productId) })))
         : undefined;
       toast({
         title: "تعذر حجز المنتجات",
@@ -878,14 +1016,60 @@ function ProductsTab({ base, queryKey }: { base: string; queryKey: unknown[] }) 
       });
     },
   });
+  // A saved line's notes are written at once (no stock or total change); an unsaved one waits for «حفظ».
+  const saveNotes = useMutation({
+    mutationFn: async ({ line, values }: { line: ProductLine; values: { customerNote: string | null; internalNote: string | null; noteOnSticker: boolean } }) => {
+      const saved = Boolean(line.lineId && savedLines.some((entry) => entry.lineId === line.lineId));
+      if (saved) await adminFetch(`${base}/products`, { method: "POST", body: JSON.stringify({ action: "notes", lineId: line.lineId, ...values }) });
+      return saved;
+    },
+    onSuccess: (saved, { line, values }) => {
+      setDraft((current) => current ? current.map((entry) => entry.lineId === line.lineId ? { ...entry, ...values } : entry) : current);
+      if (saved) void queryClient.invalidateQueries({ queryKey });
+      setNotes(null);
+      toast({ title: saved ? "تم حفظ الملاحظة" : "أُضيفت الملاحظة؛ تُحفظ مع المنتجات" });
+    },
+    onError: (error) => toast({ title: "تعذر حفظ الملاحظة", description: apiErrorMessage(error), variant: "destructive" }),
+  });
   const action = useMutation({ mutationFn: (name: string) => adminFetch(`${base}/products`, { method: "POST", body: JSON.stringify({ action: name }) }), onSuccess: () => { refreshProductFinance(); toast({ title: "تم تحديث حركة المنتجات وإجمالي الحجز" }); }, onError: (error) => toast({ title: "تعذر تحديث المنتجات", description: apiErrorMessage(error), variant: "destructive" }) });
+  const catalogLine = (item: CatalogItem, keep?: ProductLine): ProductLine => ({
+    id: keep?.id ?? -Date.now(), lineId: keep?.lineId ?? newProductLineId(), kind: "catalog", linked: true,
+    imageUrl: item.imageUrl ?? keep?.imageUrl ?? null, productId: item.id, variantId: null, productName: item.name, variantLabel: null, color: null, size: null,
+    quantity: keep?.quantity ?? 1, unitPrice: keep ? keep.unitPrice : item.price, discount: keep?.discount ?? 0, total: keep?.total ?? item.price,
+    customerNote: keep?.customerNote ?? null, internalNote: keep?.internalNote ?? null, noteOnSticker: Boolean(keep?.noteOnSticker),
+    status: "draft", available: item.available, reserved: item.reserved, barcode: item.barcode, category: item.category ?? keep?.category ?? null, stockOwnerName: item.stockOwnerName ?? null, variants: item.variants,
+  });
   const add = (item: CatalogItem) => {
+    // Linking turns the chosen manual line into this store product: same line, notes and agreed price.
+    if (linkingLine) {
+      setDraft(lines.map((line) => line.lineId === linkingLine.lineId ? catalogLine(item, line) : line));
+      setLinking(null);
+      setSearch("");
+      toast({ title: "تم ربط المنتج بالمخزون", description: "احفظ لحجز الكمية من المخزون." });
+      return;
+    }
     if (lines.some((line) => line.productId === item.id && line.variantId == null)) return;
-    setDraft([...lines, { id: -Date.now(), imageUrl: item.imageUrl ?? null, productId: item.id, variantId: null, productName: item.name, variantLabel: null, color: null, quantity: 1, unitPrice: item.price, discount: 0, total: item.price, status: "draft", available: item.available, reserved: item.reserved, barcode: item.barcode, category: item.category ?? null, stockOwnerName: item.stockOwnerName ?? null, variants: item.variants }]);
+    setDraft([...lines, catalogLine(item)]);
   };
   const update = (index: number, patch: Partial<ProductLine>) => setDraft(lines.map((line, lineIndex) => lineIndex === index ? { ...line, ...patch } : line));
+  const duplicate = (index: number) => {
+    const source = lines[index];
+    setDraft([...lines.slice(0, index + 1), { ...source, id: -Date.now(), lineId: newProductLineId(), status: isManualLine(source) ? "manual" : "draft" }, ...lines.slice(index + 1)]);
+  };
+  const remove = (index: number) => setDraft(lines.filter((_, lineIndex) => lineIndex !== index));
+  const submitManual = (line: ProductLine) => {
+    const exists = lines.some((entry) => entry.lineId === line.lineId);
+    setDraft(exists ? lines.map((entry) => entry.lineId === line.lineId ? line : entry) : [...lines, line]);
+    setManual(null);
+  };
+  const startLinking = (line: ProductLine) => {
+    setLinking(line.lineId ?? null);
+    setSearch(line.productName);
+    window.requestAnimationFrame(() => document.getElementById("booking-product-search")?.focus());
+  };
+  const stockless = <span className="ajn-op-muted">—</span>;
   return <div className="ajn-op-tab-panel ajn-op-products-panel">
-    <div className="ajn-op-section-head"><div><ShoppingBag /><span><small>المتجر والمخزون</small><h2>منتجات الحجز</h2></span></div><div className="ajn-op-actions"><OperationStatus value={products.data?.stage ?? "draft"} /><Button className="ajn-op-import" onClick={() => document.getElementById("booking-product-search")?.focus()}><ShoppingBag /> استيراد من المتجر</Button><Button variant="outline" onClick={() => action.mutate("release")} disabled={action.isPending || !lines.length}><RotateCcw /> تحرير الحجز</Button><Button className="ajn-op-primary" onClick={() => save.mutate(lines)} disabled={save.isPending || action.isPending || products.isError || (draft === null && !lines.length)}>{save.isPending ? <Loader2 className="animate-spin" /> : <Check />} حفظ وحجز المخزون</Button></div></div>
+    <div className="ajn-op-section-head"><div><ShoppingBag /><span><small>المتجر والمخزون</small><h2>منتجات الحجز</h2></span></div><div className="ajn-op-actions"><OperationStatus value={products.data?.stage ?? "draft"} /><Button className="ajn-op-import" onClick={() => document.getElementById("booking-product-search")?.focus()}><ShoppingBag /> استيراد من المتجر</Button><Button variant="outline" onClick={() => setManual({ line: null })} disabled={products.isLoading || products.isError}><PackagePlus /> إضافة منتج يدوي</Button><Button variant="outline" onClick={() => action.mutate("release")} disabled={action.isPending || !lines.length}><RotateCcw /> تحرير الحجز</Button><Button className="ajn-op-primary" onClick={() => save.mutate(lines)} disabled={save.isPending || action.isPending || products.isError || (draft === null && !lines.length)}>{save.isPending ? <Loader2 className="animate-spin" /> : <Check />} حفظ وحجز المخزون</Button></div></div>
     {billing ? <section className="ajn-op-cash-link mb-4" aria-label="تأثير المنتجات على مبلغ الحجز">
       <dl className="ajn-op-cash-figures">
         <div><dt>المنتجات المحسوبة بالحجز</dt><dd>{charge == null ? "بحاجة إلى مطابقة" : money(charge)}</dd></div>
@@ -902,9 +1086,51 @@ function ProductsTab({ base, queryKey }: { base: string; queryKey: unknown[] }) 
         <div><dt>المتبقي المتوقع بعد الحفظ</dt><dd>{money(Math.max(0, nextTotal - billing.paid))}</dd></div>
       </dl> : null}
     </section> : null}
-    <div className="ajn-op-picker"><Search /><Input id="booking-product-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="ابحث باسم المنتج أو الباركود" /><div className="ajn-op-picker-results">{catalog.data?.data?.map((item) => <Button variant="ghost" key={item.id} type="button" onClick={() => add(item)} disabled={item.available <= 0}><ProductThumb src={item.imageUrl} name={item.name} /><span><b>{item.name}</b><small>{item.stockOwnerName ? `مخزون مشترك مع ${item.stockOwnerName}` : item.barcode || item.category || "منتج متجر"}</small></span><span><strong>{item.available}</strong><small>متاح</small></span><Plus /></Button>)}</div></div>
-    <QueryState loading={products.isLoading} error={products.error} empty={!lines.length}><div className="ajn-op-table-wrap"><table className="ajn-op-table ajn-op-products-table"><thead><tr><th>المنتج</th><th>الفئة</th><th>المتغير</th><th>اللون</th><th>المخزن</th><th>المتاح</th><th>المحجوز</th><th>المطلوب</th><th>المجهز</th><th>المسلّم</th><th>السعر</th><th>الخصم</th><th>الإجمالي</th><th>الحالة</th><th aria-label="إزالة" /></tr></thead><tbody>{lines.map((line, index) => { const item = catalog.data?.data.find((entry) => entry.id === line.productId); const variants = item?.variants ?? line.variants ?? []; const prepared = line.status === "consumed" ? line.quantity : 0; return <tr key={`${line.productId}:${line.variantId ?? 0}:${line.id}`}><td><div className="ajn-op-product-cell"><ProductThumb src={line.imageUrl ?? item?.imageUrl} name={line.productName} onOpen={(src) => setPreview({ src, name: line.productName })} /><span><b>{line.productName}</b><small>{line.stockOwnerName ? `مخزون مشترك مع ${line.stockOwnerName}` : line.barcode}</small></span></div></td><td>{item?.category || line.category || "متجر AJN"}</td><td><select value={line.variantId ?? ""} onChange={(event) => { const variantId = event.target.value ? Number(event.target.value) : null; const variant = variants.find((entry) => entry.id === variantId); update(index, { variantId, variantLabel: variant ? [variant.color, variant.size].filter(Boolean).join(" / ") : null, color: variant?.color ?? null, available: variant?.available ?? item?.available ?? line.available }); }}><option value="">بدون متغير</option>{variants.map((variant) => <option key={variant.id} value={variant.id}>{[variant.color, variant.size].filter(Boolean).join(" / ")} · متاح {variant.available}</option>)}</select></td><td>{line.color || "—"}</td><td><select aria-label={`مخزن ${line.productName}`} value={line.warehouseId ?? ""} disabled={line.status === "consumed"} onChange={(event) => update(index, { warehouseId: event.target.value ? Number(event.target.value) : null })}><option value="">الرئيسي</option>{(warehouseOptions.data?.data ?? []).filter((row) => !row.isMain && row.isActive).map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}</select></td><td className={line.quantity > line.available ? "is-danger" : ""}>{line.available}</td><td>{line.reserved}</td><td><Input type="number" min={1} value={line.quantity} onChange={(event) => update(index, { quantity: Math.max(1, Number(event.target.value) || 1) })} /></td><td>{prepared}</td><td>{prepared}</td><td><Input type="number" min={0} value={line.unitPrice} onChange={(event) => update(index, { unitPrice: Math.max(0, Number(event.target.value) || 0) })} /></td><td><Input type="number" min={0} value={line.discount} onChange={(event) => update(index, { discount: Math.max(0, Number(event.target.value) || 0) })} /></td><td>{money(workspaceProductLineAmount(line))}</td><td><OperationStatus value={line.status} /></td><td><Button variant="ghost" size="icon" aria-label={`إزالة ${line.productName}`} onClick={() => setDraft(lines.filter((_, lineIndex) => lineIndex !== index))}>×</Button></td></tr>; })}</tbody><tfoot><tr><td colSpan={11}>إجمالي منتجات الحجز</td><td>{money(subtotal)}</td><td colSpan={2} /></tr></tfoot></table></div></QueryState>
+    {linkingLine ? <div className="ajn-op-link-banner" role="status"><Link2 /><p>اختر من نتائج البحث منتج المتجر الذي يقابل <b>«{linkingLine.productName}»</b>. يبقى السعر والكمية والملاحظات كما هي، ويُحجز المخزون عند الحفظ.</p><Button variant="outline" size="sm" onClick={() => { setLinking(null); setSearch(""); }}>إلغاء الربط</Button></div> : null}
+    <div className="ajn-op-picker"><Search /><Input id="booking-product-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="ابحث باسم المنتج أو الباركود" /><div className="ajn-op-picker-results">{catalog.data?.data?.map((item) => <Button variant="ghost" key={item.id} type="button" onClick={() => add(item)} disabled={item.available <= 0}><ProductThumb src={item.imageUrl} name={item.name} /><span><b>{item.name}</b><small>{item.stockOwnerName ? `مخزون مشترك مع ${item.stockOwnerName}` : item.barcode || item.category || "منتج متجر"}</small></span><span><strong>{item.available}</strong><small>متاح</small></span>{linkingLine ? <Link2 /> : <Plus />}</Button>)}</div></div>
+    <QueryState loading={products.isLoading} error={products.error} empty={!lines.length}><div className="ajn-op-table-wrap"><table className="ajn-op-table ajn-op-products-table"><thead><tr><th>المنتج</th><th>الفئة</th><th>المتغير</th><th>اللون</th><th>المخزن</th><th>المتاح</th><th>المحجوز</th><th>المطلوب</th><th>المجهز</th><th>المسلّم</th><th>السعر</th><th>الخصم</th><th>الإجمالي</th><th>الحالة</th><th aria-label="إجراءات السطر" /></tr></thead><tbody>{lines.map((line, index) => {
+      const manualLine = isManualLine(line);
+      const item = manualLine ? undefined : catalog.data?.data.find((entry) => entry.id === line.productId);
+      const variants = item?.variants ?? line.variants ?? [];
+      const prepared = line.status === "consumed" ? line.quantity : 0;
+      const hasNotes = lineHasNotes(line);
+      return <tr key={productLineRowKey(line, index)} className={linking && line.lineId === linking ? "is-linking" : undefined}>
+        <td><div className="ajn-op-product-cell"><ProductThumb src={line.imageUrl ?? item?.imageUrl} name={line.productName} onOpen={(src) => setPreview({ src, name: line.productName })} /><span>
+          <b>{line.productName}</b>
+          {manualLine ? <span className="ajn-op-line-tags"><span className="ajn-op-line-tag">إضافة يدوية</span>{line.savedProductId ? <span className="ajn-op-line-tag is-quiet">محفوظ في الكتالوج</span> : null}</span>
+            : <small>{line.stockOwnerName ? `مخزون مشترك مع ${line.stockOwnerName}` : line.barcode}</small>}
+          {hasNotes ? <button type="button" className="ajn-op-line-note" onClick={() => line.lineId && setNotes({ lineId: line.lineId, mode: "view" })} aria-label={`عرض ملاحظات ${line.productName}`}><StickyNote /><span>{line.customerNote?.trim() ? <><small>للزبون: </small>{line.customerNote}</> : <><small>داخلية: </small>{line.internalNote}</>}{line.customerNote?.trim() && line.internalNote?.trim() ? <small> · وملاحظة داخلية</small> : null}</span></button> : null}
+        </span></div></td>
+        <td>{manualLine ? line.category || "—" : item?.category || line.category || "متجر AJN"}</td>
+        <td>{manualLine ? line.size || "—" : <select value={line.variantId ?? ""} onChange={(event) => { const variantId = event.target.value ? Number(event.target.value) : null; const variant = variants.find((entry) => entry.id === variantId); update(index, { variantId, variantLabel: variant ? [variant.color, variant.size].filter(Boolean).join(" / ") : null, color: variant?.color ?? null, size: variant?.size ?? null, available: variant?.available ?? item?.available ?? line.available }); }}><option value="">بدون متغير</option>{variants.map((variant) => <option key={variant.id} value={variant.id}>{[variant.color, variant.size].filter(Boolean).join(" / ")} · متاح {variant.available}</option>)}</select>}</td>
+        <td>{line.color || "—"}</td>
+        <td>{manualLine ? stockless : <select aria-label={`مخزن ${line.productName}`} value={line.warehouseId ?? ""} disabled={line.status === "consumed"} onChange={(event) => update(index, { warehouseId: event.target.value ? Number(event.target.value) : null })}><option value="">الرئيسي</option>{(warehouseOptions.data?.data ?? []).filter((row) => !row.isMain && row.isActive).map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}</select>}</td>
+        <td className={!manualLine && line.quantity > Number(line.available ?? 0) ? "is-danger" : ""}>{manualLine ? stockless : line.available}</td>
+        <td>{manualLine ? stockless : line.reserved}</td>
+        <td><Input type="number" min={1} value={line.quantity} onChange={(event) => update(index, { quantity: Math.max(1, Number(event.target.value) || 1) })} aria-label={`كمية ${line.productName}`} /></td>
+        <td>{manualLine ? stockless : prepared}</td>
+        <td>{manualLine ? stockless : prepared}</td>
+        <td><Input type="number" min={0} value={line.unitPrice} onChange={(event) => update(index, { unitPrice: Math.max(0, Number(event.target.value) || 0) })} aria-label={`سعر ${line.productName}`} /></td>
+        <td><Input type="number" min={0} value={line.discount} onChange={(event) => update(index, { discount: Math.max(0, Number(event.target.value) || 0) })} aria-label={`خصم ${line.productName}`} /></td>
+        <td>{money(workspaceProductLineAmount(line))}</td>
+        <td>{manualLine ? <OperationStatus value="manual" label="غير مرتبط بالمخزون" /> : <OperationStatus value={line.status} />}</td>
+        <td><DropdownMenu><DropdownMenuTrigger asChild><Button variant="ghost" size="icon" aria-label={`إجراءات ${line.productName}`}><MoreHorizontal /></Button></DropdownMenuTrigger><DropdownMenuContent align="end" className="min-w-[12rem]">
+          {hasNotes ? <>
+            <DropdownMenuItem onSelect={() => line.lineId && setNotes({ lineId: line.lineId, mode: "view" })}><StickyNote className="h-4 w-4" /> عرض الملاحظة</DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => line.lineId && setNotes({ lineId: line.lineId, mode: "edit" })}><Pencil className="h-4 w-4" /> تعديل الملاحظة</DropdownMenuItem>
+          </> : <DropdownMenuItem onSelect={() => line.lineId && setNotes({ lineId: line.lineId, mode: "edit" })}><StickyNote className="h-4 w-4" /> إضافة ملاحظة</DropdownMenuItem>}
+          {manualLine ? <DropdownMenuItem onSelect={() => setManual({ line })}><Pencil className="h-4 w-4" /> تعديل بيانات المنتج</DropdownMenuItem> : null}
+          <DropdownMenuItem onSelect={() => duplicate(index)}><Copy className="h-4 w-4" /> نسخ المنتج</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => setSticker(line)}><Printer className="h-4 w-4" /> طباعة استيكر</DropdownMenuItem>
+          {manualLine ? <DropdownMenuItem onSelect={() => startLinking(line)}><Link2 className="h-4 w-4" /> ربط بمنتج من المخزون</DropdownMenuItem> : null}
+          <DropdownMenuSeparator />
+          <DropdownMenuItem className="text-destructive focus:text-destructive" onSelect={() => remove(index)}><Trash2 className="h-4 w-4" /> حذف المنتج</DropdownMenuItem>
+        </DropdownMenuContent></DropdownMenu></td>
+      </tr>; })}</tbody><tfoot><tr><td colSpan={12}>إجمالي منتجات الحجز</td><td>{money(subtotal)}</td><td colSpan={2} /></tr></tfoot></table></div>{draft !== null ? <p className="ajn-op-draft-hint" role="status">تغييرات غير محفوظة. اضغط «حفظ وحجز المخزون» لتثبيتها وتحديث إجمالي الحجز.</p> : null}</QueryState>
     <ProductImagePreview image={preview} onClose={() => setPreview(null)} />
+    <ManualProductDialog open={manual !== null} initial={manual?.line ?? null} onClose={() => setManual(null)} onSubmit={submitManual} />
+    <ProductNotesDialog line={notesLine} mode={notes?.mode ?? "view"} busy={saveNotes.isPending} onMode={(mode) => setNotes((current) => current ? { ...current, mode } : current)} onClose={() => setNotes(null)} onSave={(values) => notesLine && saveNotes.mutate({ line: notesLine, values })} />
+    <BookingProductStickerDialog booking={booking} line={sticker} onOpenChange={(open) => { if (!open) setSticker(null); }} />
   </div>;
 }
 
@@ -1059,8 +1285,11 @@ function buildPreparationListHtml(
   const productRows = products
     .filter((item) => item?.status !== "released")
     .map((item) => {
-      const variant = item.variantLabel || item.color || "";
-      return `<tr><td class="chk">☐</td>${images ? picture(item.imageUrl) : ""}<td>${esc(item.productName)}${variant ? ` <small>(${esc(variant)})</small>` : ""}</td><td class="num">${esc(item.quantity)}</td><td class="num">${item.status === "consumed" ? esc(item.quantity) : ""}</td><td>${esc(item.barcode ?? "")}</td><td></td></tr>`;
+      const variant = item.variantLabel || [item.color, item.size].filter(Boolean).join(" / ");
+      const manual = item.kind === "manual" || item.productId == null;
+      // Preparation is a staff sheet: both the customer note and the internal note are shown.
+      const notes = [item.customerNote ? `<div class="note"><b>للزبون:</b> ${esc(item.customerNote)}</div>` : "", (item.internalNote ?? item.note) ? `<div class="note"><b>داخلية:</b> ${esc(item.internalNote ?? item.note)}</div>` : ""].join("");
+      return `<tr><td class="chk">☐</td>${images ? picture(item.imageUrl) : ""}<td>${esc(item.productName)}${variant ? ` <small>(${esc(variant)})</small>` : ""}${manual ? `<div class="tag">إضافة يدوية · غير مرتبط بالمخزون</div>` : ""}</td><td class="num">${esc(item.quantity)}</td><td class="num">${item.status === "consumed" ? esc(item.quantity) : ""}</td><td>${esc(item.barcode ?? "")}</td><td>${notes}</td></tr>`;
     })
     .join("");
   const assetRows = assets
@@ -1091,6 +1320,9 @@ function buildPreparationListHtml(
     .pic { width: 64px; padding: 3px; text-align: center; vertical-align: middle; }
     .pic img { display: block; width: 56px; height: 56px; margin: 0 auto; object-fit: contain; }
     .nopic { color: #777; }
+    .note { white-space: pre-wrap; font-size: 11px; line-height: 1.6; }
+    .note + .note { margin-top: 3px; }
+    .tag { display: inline-block; margin-top: 3px; border: 1px solid #000; border-radius: 4px; padding: 0 5px; font-size: 10px; font-weight: 700; }
     tr { break-inside: avoid; page-break-inside: avoid; }
     .with-pics tbody td { vertical-align: middle; }
     @media print { body { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }

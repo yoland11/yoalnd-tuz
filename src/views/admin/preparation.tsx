@@ -30,11 +30,17 @@ type PrepCard = {
   departments: string[]; rollup: Rollup; detailHref: string; bookingStatus: string | null; supportsPreparation: boolean;
 };
 type PrepList = { cards: PrepCard[]; summary: { bookings: number; totalItems: number; ready: number; preparing: number; shortage: number; needsPurchase: number; completed: number } };
+/** Staff sheets show the preparation note plus both product-line notes. */
+const prepItemNotes = (item: { note: string | null; customerNote?: string | null; internalNote?: string | null }) =>
+  [item.note, item.customerNote ? `للزبون: ${item.customerNote}` : null, item.internalNote ? `داخلية: ${item.internalNote}` : null].filter(Boolean).join(" · ") || null;
+
 type PrepItem = {
   key: string; kind: "product" | "asset" | "manual"; productId: number | null; name: string; sku: string | null; department: string;
   required: number; totalStock: number; reservedByOthers: number; available: number; shortfall: number; status: string;
   assigneeName: string | null; assigneeId?: number | null; priority: string; deadline: string | null; note: string | null; purchaseRequested: boolean; evidenceCount: number;
   manual?: boolean; infoOnly?: boolean; preparationState?:string|null;stockIssued?:boolean;availabilityKnown?: boolean;
+  /** A manual product line of the booking (no stock), and the notes typed on the booking's product lines. */
+  unlinked?: boolean; customerNote?: string | null; internalNote?: string | null;
   /** The product's first picture (asked for with ?images=1). */
   imageUrl?: string | null;
 };
@@ -181,9 +187,9 @@ export function PreparationDetail({ card }: { card: Pick<PrepCard,"source"|"id">
                 {deptItems.map((item) => (
                   <tr key={item.key} className="border-t border-border/20">
                     <td className="p-2">{item.infoOnly || standalone ? null : <input type="checkbox" checked={selected.includes(item.key)} onChange={() => toggle(item.key)} aria-label={`تحديد ${item.name}`} />}</td>
-                    <td className="p-2"><div className="flex min-w-[12rem] items-center gap-2.5"><PrepItemThumb item={item} onOpen={setPreview} /><div className="min-w-0"><div className="flex items-center gap-1.5"><span className="font-medium text-foreground">{item.name}</span>{item.manual ? <span className="shrink-0 rounded-full bg-primary/10 px-1.5 py-0 text-[9px] font-bold text-primary">{item.infoOnly ? "للعلم" : "يدوي"}</span> : null}</div>{item.sku ? <div className="font-mono text-[10px] text-muted-foreground" dir="ltr">{item.sku}</div> : null}{item.note ? <div className="mt-0.5 text-[10px] text-muted-foreground">{item.note}</div> : null}</div></div></td>
+                    <td className="p-2"><div className="flex min-w-[12rem] items-center gap-2.5"><PrepItemThumb item={item} onOpen={setPreview} /><div className="min-w-0"><div className="flex items-center gap-1.5"><span className="font-medium text-foreground">{item.name}</span>{item.manual ? <span className="shrink-0 rounded-full bg-primary/10 px-1.5 py-0 text-[9px] font-bold text-primary">{item.infoOnly ? "للعلم" : "يدوي"}</span> : null}{item.unlinked ? <span className="shrink-0 rounded-full bg-primary/10 px-1.5 py-0 text-[9px] font-bold text-primary">إضافة يدوية</span> : null}</div>{item.sku ? <div className="font-mono text-[10px] text-muted-foreground" dir="ltr">{item.sku}</div> : null}{item.note ? <div className="mt-0.5 text-[10px] text-muted-foreground">{item.note}</div> : null}{item.customerNote ? <div className="mt-0.5 line-clamp-2 whitespace-pre-line break-words text-[10px] text-foreground" title={item.customerNote}><b>للزبون:</b> {item.customerNote}</div> : null}{item.internalNote ? <div className="mt-0.5 line-clamp-2 whitespace-pre-line break-words text-[10px] text-foreground" title={item.internalNote}><b>داخلية:</b> {item.internalNote}</div> : null}</div></div></td>
                     <td className="p-2 tabular-nums">{item.required}</td>
-                    <td className="p-2 tabular-nums">{item.manual && !item.availabilityKnown ? <span className="text-muted-foreground">—</span> : <>{item.available}<span className="text-muted-foreground"> / {item.totalStock}</span>{item.manual ? <small className="block text-muted-foreground">للعلم فقط</small> : null}</>}</td>
+                    <td className="p-2 tabular-nums">{item.unlinked ? <span className="text-muted-foreground">غير مرتبط بالمخزون</span> : item.manual && !item.availabilityKnown ? <span className="text-muted-foreground">—</span> : <>{item.available}<span className="text-muted-foreground"> / {item.totalStock}</span>{item.manual ? <small className="block text-muted-foreground">للعلم فقط</small> : null}</>}</td>
                     <td className="p-2">
                       <StatusBadge status={item.status} />{item.shortfall > 0 ? <span className="mr-1 text-[11px] text-status-danger">({item.shortfall})</span> : null}
                       {!standalone && (item.status === "needs_purchase" || item.status === "shortage") ? (
@@ -282,10 +288,10 @@ export default function PreparationPage() {
             name: item.name,
             code: item.sku,
             required: item.required,
-            available: item.manual && !item.availabilityKnown ? null : item.available,
+            available: (item.manual && !item.availabilityKnown) || item.unlinked ? null : item.available,
             status: STATUS_META[item.status]?.label ?? item.status,
             assigneeName: item.assigneeName,
-            note: item.note,
+            note: prepItemNotes(item),
           })),
         }), 320);
         return;
@@ -294,10 +300,10 @@ export default function PreparationPage() {
         { key: "department", header: "القسم", width: 12, priority: "high", value: (r) => deptLabel(r.department) },
         { key: "name", header: "العنصر", width: 20, priority: "high", value: (r) => (r.sku ? `${r.name} — ${r.sku}` : r.name) },
         { key: "required", header: "الكمية", width: 8, kind: "number", align: "center", priority: "high" },
-        { key: "available", header: "المتاح (للعلم)", width: 8, align: "center", priority: "medium", value: (r) => r.manual && !r.availabilityKnown ? "—" : r.available },
+        { key: "available", header: "المتاح (للعلم)", width: 8, align: "center", priority: "medium", value: (r) => (r.manual && !r.availabilityKnown) || r.unlinked ? "—" : r.available },
         { key: "status", header: "الحالة", width: 12, align: "center", priority: "high", value: (r) => STATUS_META[r.status]?.label ?? r.status },
         { key: "assigneeName", header: "المسؤول", width: 12, priority: "medium", value: (r) => r.assigneeName || "—" },
-        { key: "note", header: "ملاحظات", width: 16, priority: "low", value: (r) => r.note || "" },
+        { key: "note", header: "ملاحظات", width: 16, priority: "low", value: (r) => prepItemNotes(r) || "" },
       ];
       const rollup = detail.rollup;
       await exportReport<PrepItem>({

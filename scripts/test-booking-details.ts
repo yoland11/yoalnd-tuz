@@ -99,7 +99,11 @@ assert.ok(!api.includes('resource === "catalog-legacy"'), "no duplicated catalog
 assert.match(server, /AND file_url IS NULL RETURNING \*/, "a version's file is written once");
 assert.match(server, /AND status = 'approved' AND signed_file_url IS NULL RETURNING \*/);
 assert.ok(!/UPDATE booking_agreements SET[^;]*snapshot\s*=/.test(server), "snapshots are never rewritten");
-assert.match(server, /if \(\(current as Row\)\.fingerprint !== target\.snapshot\?\.fingerprint\)/, "a signature never approves details that changed");
+assert.match(server, /if \(!matchesCustomerVersion\(current as Row, target\.snapshot\)\)/, "a signature never approves details that changed");
+// Products joined the agreement in fingerprint version 2; earlier versions are compared with the version-1 view only.
+assert.match(server, /customerFingerprint\(current, Number\(saved\.fingerprintVersion\) >= 2 \? 2 : 1\) === saved\.fingerprint/, "approvals made before products joined the agreement stay valid");
+assert.match(server, /fingerprintVersion: FINGERPRINT_VERSION, fingerprint: customerFingerprint\(snapshot\)/, "new customer versions record their fingerprint version");
+assert.match(server, /return docType === "customer" \? view : \{ \.\.\.view, internalNote/, "customer agreement products never carry the internal note");
 assert.match(server, /if \(target\.status !== "awaiting_approval"\) throw new BookingDetailsError\("هذه نسخة سابقة؛ لا يُعتمد إلا أحدث نسخة"/);
 assert.match(server, /pg_advisory_xact_lock\(84211/, "version numbers are allocated under a lock");
 assert.match(server, /const components = customerComponents\(all as ComponentSnapshot\[\]\);/, "customer snapshot strips costs and internal notes");
