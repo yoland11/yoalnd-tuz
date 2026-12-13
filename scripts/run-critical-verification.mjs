@@ -81,6 +81,7 @@ const steps = [
   ["Booking product lines: notes, manual products, one reservation per product, customer-safe documents", "pnpm", ["run", "test:booking-product-lines"]],
   ["Booking payments reach the cash box", "pnpm", ["run", "test:booking-cashbox"]],
   ["Supplier form opens for add and edit", "pnpm", ["run", "test:supplier-form"]],
+  ["Image upload recovers from a stale saved session", "pnpm", ["run", "test:image-upload-resume"]],
   ["Services added to a saved booking", "pnpm", ["run", "test:booking-add-services"]],
   ["Booking invoice lists every part of the booking", "pnpm", ["run", "test:booking-invoice-lines"]],
   ["Opening intro: public pages only, once per visit, skippable", "pnpm", ["run", "test:site-intro"]],

@@ -296,6 +296,9 @@ export function ImageUploadEditor({
           });
         } catch (cause) {
           if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
+          // Show the real reason (the server's answer or the connection message), not one fixed line.
+          if (cause instanceof ImageUploadError) throw cause;
+          console.error("Image upload failed", cause);
           throw new ImageUploadError("تعذر رفع الصورة");
         }
         const displayValue = size > outputByteTarget(kind) ? stored.largeUrl : dataUrl;

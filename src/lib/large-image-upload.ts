@@ -17,7 +17,8 @@ export type StoredFileUpload = { url: string; checksum: string; mime: string };
 export type ImageUploadProgress = { percent: number; uploadedBytes: number; totalBytes: number; bytesPerSecond: number; remainingSeconds: number | null; phase: "original" | "optimizing" | "complete" };
 
 export class ImageUploadError extends Error {
-  constructor(message: string, readonly retryable = false) { super(message); this.name = "ImageUploadError"; }
+  /** `status` is the HTTP status when the server answered; it is absent for device and network failures. */
+  constructor(message: string, readonly retryable = false, readonly status?: number) { super(message); this.name = "ImageUploadError"; }
 }
 
 export function imageUploadFolder(kind: string): string {
@@ -117,7 +118,7 @@ async function uploadRequest<T>(action: string, payload: Record<string, unknown>
     throw new ImageUploadError("تعذر الاتصال بالتخزين. سيُحتفظ بالتقدم لإعادة المحاولة.", true);
   }
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new ImageUploadError(String(data?.error || "تعذر رفع الصورة."), response.status >= 500 || response.status === 408);
+  if (!response.ok) throw new ImageUploadError(String(data?.error || "تعذر رفع الصورة."), response.status >= 500 || response.status === 408, response.status);
   return data as T;
 }
 
@@ -129,27 +130,46 @@ async function blobToBase64(blob: Blob): Promise<string> {
 
 async function uploadChunked(file: File, folder: string, suffix: string, mime: string, digest: string, signal: AbortSignal | undefined, onProgress: (uploaded: number) => void): Promise<string> {
   const key = sessionKey(folder, digest, suffix);
-  let session = typeof window !== "undefined" ? window.sessionStorage.getItem(key) : null;
+  const saved = typeof window !== "undefined" ? window.sessionStorage : null;
+  let session = saved?.getItem(key) ?? null;
   let offset = 0;
   if (session) {
-    const status = await uploadRequest<{ offset: number; url?: string }>("status", { session });
-    if (status.url) return status.url;
-    offset = Math.max(0, Number(status.offset ?? 0));
-  } else {
-    const started = await uploadRequest<{ session?: string; offset?: number; url?: string }>("init", { name: file.name, size: file.size, mime, checksum: digest, folder, suffix });
+    try {
+      const status = await uploadRequest<{ offset: number; url?: string }>("status", { session }, signal);
+      if (status.url) { saved?.removeItem(key); return status.url; }
+      offset = Math.max(0, Number(status.offset ?? 0));
+    } catch (error) {
+      // The server answered but will not resume this saved session: it expired (two hours),
+      // another user signed in on this device saved it, or its partial file is gone.
+      // Start a fresh upload instead of repeating the same refusal on every retry.
+      if (!(error instanceof ImageUploadError) || error.status === undefined) throw error;
+      saved?.removeItem(key);
+      session = null;
+    }
+  }
+  if (!session) {
+    const started = await uploadRequest<{ session?: string; offset?: number; url?: string }>("init", { name: file.name, size: file.size, mime, checksum: digest, folder, suffix }, signal);
     if (started.url) return started.url;
     session = started.session ?? null; offset = Math.max(0, Number(started.offset ?? 0));
     if (!session) throw new ImageUploadError("تعذر بدء رفع الصورة إلى التخزين.", true);
-    if (typeof window !== "undefined") window.sessionStorage.setItem(key, session);
+    saved?.setItem(key, session);
   }
   while (offset < file.size) {
     if (signal?.aborted) throw new DOMException("Upload cancelled", "AbortError");
     const chunk = file.slice(offset, Math.min(file.size, offset + IMAGE_UPLOAD_CHUNK_BYTES));
-    const response = await uploadRequest<{ offset: number; url?: string }>("chunk", { session, offset, chunk: await blobToBase64(chunk) }, signal);
+    let response: { offset: number; url?: string };
+    try {
+      response = await uploadRequest<{ offset: number; url?: string }>("chunk", { session, offset, chunk: await blobToBase64(chunk) }, signal);
+    } catch (error) {
+      // A refusal (not a dropped connection or a server fault) means this session cannot
+      // continue, so the next try starts fresh; otherwise the session is kept to resume.
+      if (error instanceof ImageUploadError && error.status !== undefined && !error.retryable) saved?.removeItem(key);
+      throw error;
+    }
     const nextOffset = Number(response.offset ?? 0);
     if (!Number.isFinite(nextOffset) || nextOffset <= offset) throw new ImageUploadError("تعذر متابعة رفع الصورة. أعد المحاولة.", true);
     offset = nextOffset; onProgress(offset);
-    if (response.url) { if (typeof window !== "undefined") window.sessionStorage.removeItem(key); return response.url; }
+    if (response.url) { saved?.removeItem(key); return response.url; }
   }
   throw new ImageUploadError("اكتمل الإرسال لكن لم يتأكد التخزين. أعد المحاولة.", true);
 }
