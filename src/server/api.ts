@@ -9592,7 +9592,11 @@ async function ensureCrewsTable(): Promise<void> {
         ),
       )
       .then(() => db.execute(sql`select 1`))
-      .then(() => undefined);
+      .then(() => undefined)
+      .catch((error) => {
+        crewsTablePromise = null;
+        throw error;
+      });
   }
   await crewsTablePromise;
 }
@@ -9609,7 +9613,11 @@ async function ensureOtpTable(): Promise<void> {
         await db.execute(sql`select 1`);
         await db.execute(sql`select 1`);
       })
-      .then(() => undefined);
+      .then(() => undefined)
+      .catch((error) => {
+        otpTablePromise = null;
+        throw error;
+      });
   }
   await otpTablePromise;
 }
@@ -9624,7 +9632,11 @@ async function ensureCustomerProfileColumns(): Promise<void> {
       .then(() => db.execute(sql`select 1`))
       .then(() => db.execute(sql`select 1`))
       .then(() => db.execute(sql`select 1`))
-      .then(() => undefined);
+      .then(() => undefined)
+      .catch((error) => {
+        customerProfilePromise = null;
+        throw error;
+      });
   }
   await customerProfilePromise;
 }
@@ -9649,7 +9661,11 @@ async function ensureCustomerAddressTables(): Promise<void> {
       .then(() => db.execute(sql`select 1`))
       .then(() => db.execute(sql`select 1`))
       .then(() => db.execute(sql`select 1`))
-      .then(() => undefined);
+      .then(() => undefined)
+      .catch((error) => {
+        customerAddressTablesPromise = null;
+        throw error;
+      });
   }
   await customerAddressTablesPromise;
 }
@@ -9683,7 +9699,11 @@ async function ensureTrackingColumns(): Promise<void> {
       .then(() => db.execute(sql`select 1`))
       .then(() => db.execute(sql`select 1`))
       .then(() => db.execute(sql`select 1`))
-      .then(() => undefined);
+      .then(() => undefined)
+      .catch((error) => {
+        trackingColumnsPromise = null;
+        throw error;
+      });
   }
   await trackingColumnsPromise;
 }
@@ -9725,7 +9745,11 @@ async function ensurePaymentWorkflowColumns(): Promise<void> {
       )
       .then(() => db.execute(sql`select 1`))
       .then(() => db.execute(sql`select 1`))
-      .then(() => undefined);
+      .then(() => undefined)
+      .catch((error) => {
+        paymentWorkflowColumnsPromise = null;
+        throw error;
+      });
   }
   await paymentWorkflowColumnsPromise;
 }
@@ -9737,7 +9761,11 @@ async function ensureArchiveColumns(): Promise<void> {
       .then(() => db.execute(sql`select 1`))
       .then(() => db.execute(sql`select 1`))
       .then(() => db.execute(sql`select 1`))
-      .then(() => undefined);
+      .then(() => undefined)
+      .catch((error) => {
+        archiveColumnsPromise = null;
+        throw error;
+      });
   }
   await archiveColumnsPromise;
 }
@@ -9752,7 +9780,11 @@ async function ensureStaffTableShape(): Promise<void> {
       .then(() => db.execute(sql`select 1`))
       .then(() => db.execute(sql`select 1`))
       .then(() => db.execute(sql`select 1`))
-      .then(() => undefined);
+      .then(() => undefined)
+      .catch((error) => {
+        staffTableShapePromise = null;
+        throw error;
+      });
   }
   await staffTableShapePromise;
 }
@@ -9762,7 +9794,11 @@ async function ensureStaffActivityColumn(): Promise<void> {
   if (!staffActivityColumnPromise) {
     staffActivityColumnPromise = db
       .execute(sql`select 1`)
-      .then(() => undefined);
+      .then(() => undefined)
+      .catch((error) => {
+        staffActivityColumnPromise = null;
+        throw error;
+      });
   }
   await staffActivityColumnPromise;
 }
@@ -9777,7 +9813,11 @@ async function ensureActivityTables(): Promise<void> {
       .then(() => db.execute(sql`select 1`))
       .then(() => db.execute(sql`select 1`))
       .then(() => db.execute(sql`select 1`))
-      .then(() => undefined);
+      .then(() => undefined)
+      .catch((error) => {
+        activityTablesPromise = null;
+        throw error;
+      });
   }
   await activityTablesPromise;
 }
@@ -9796,7 +9836,11 @@ async function ensureOrderReviewsTable(): Promise<void> {
       .execute(sql`select 1`)
       .then(() => db.execute(sql`select 1`))
       .then(() => db.execute(sql`select 1`))
-      .then(() => undefined);
+      .then(() => undefined)
+      .catch((error) => {
+        orderReviewsTablePromise = null;
+        throw error;
+      });
   }
   await orderReviewsTablePromise;
 }
@@ -9815,7 +9859,11 @@ async function ensureCustomerRewards(): Promise<void> {
       .then(() => db.execute(sql`select 1`))
       .then(() => db.execute(sql`select 1`))
       .then(() => db.execute(sql`select 1`))
-      .then(() => undefined);
+      .then(() => undefined)
+      .catch((error) => {
+        customerRewardsPromise = null;
+        throw error;
+      });
   }
   await customerRewardsPromise;
 }
@@ -9824,7 +9872,11 @@ async function ensureImageMetadataColumns(): Promise<void> {
   if (!imageMetadataColumnsPromise) {
     imageMetadataColumnsPromise = db
       .execute(sql`select 1`)
-      .then(() => undefined);
+      .then(() => undefined)
+      .catch((error) => {
+        imageMetadataColumnsPromise = null;
+        throw error;
+      });
   }
   await imageMetadataColumnsPromise;
 }
@@ -9833,7 +9885,11 @@ async function ensureProductColorColumns(): Promise<void> {
   if (!productColorColumnsPromise) {
     productColorColumnsPromise = db
       .execute(sql`select 1`)
-      .then(() => undefined);
+      .then(() => undefined)
+      .catch((error) => {
+        productColorColumnsPromise = null;
+        throw error;
+      });
   }
   await productColorColumnsPromise;
 }

@@ -33,7 +33,7 @@ const workspaceItem = z.object({
 
 let ready: Promise<void> | null = null;
 async function ensureBrideTables() {
-  if (!ready) ready = db.execute(sql`select 1`).then(() => undefined);
+  if (!ready) ready = db.execute(sql`select 1`).then(() => undefined).catch((error) => { ready = null; throw error; });
   return ready;
 }
 async function bookingFor(customer: Customer, bookingId?: number) {

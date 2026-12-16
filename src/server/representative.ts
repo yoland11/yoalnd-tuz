@@ -78,7 +78,7 @@ function has(user: GraduationAdminUser, permission: string) {
 
 let ready: Promise<void> | null = null;
 async function ensureRepresentativeTables() {
-  if (!ready) ready = db.execute(sql`select 1`).then(() => undefined);
+  if (!ready) ready = db.execute(sql`select 1`).then(() => undefined).catch((error) => { ready = null; throw error; });
   return ready;
 }
 

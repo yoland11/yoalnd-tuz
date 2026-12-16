@@ -108,6 +108,7 @@
     "test:booking-product-lines": "node ./scripts/run-tsx.mjs --tsconfig ./tsconfig.json ./scripts/test-booking-product-lines.ts",
     "test:supplier-form": "node ./scripts/test-supplier-form.mjs",
     "test:image-upload-resume": "node ./scripts/test-image-upload-resume.mjs",
+    "test:cached-checks-retry": "node ./scripts/test-cached-checks-retry.mjs",
     "test:booking-cashbox": "node ./scripts/test-booking-cashbox-link.mjs && node ./scripts/run-tsx.mjs --tsconfig ./tsconfig.json ./scripts/test-booking-cash-link.ts",
     "test:company-loans": "node ./scripts/test-company-loans-approval.mjs",
     "test:booking-transport": "node ./scripts/run-tsx.mjs --tsconfig ./tsconfig.json ./scripts/test-booking-transport-vehicle.ts",

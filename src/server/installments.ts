@@ -33,7 +33,7 @@ const paymentInput = z.object({ amount: z.coerce.number().positive(), paymentMet
 
 let ready: Promise<void> | null = null;
 async function ensureTables() {
-  if (!ready) ready = db.execute(sql`select 1`).then(() => undefined);
+  if (!ready) ready = db.execute(sql`select 1`).then(() => undefined).catch((error) => { ready = null; throw error; });
   return ready;
 }
 
