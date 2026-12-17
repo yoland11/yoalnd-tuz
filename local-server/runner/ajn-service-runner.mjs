@@ -4,6 +4,7 @@ import { createWriteStream } from "node:fs";
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { startDatabaseLockGuard } from "./database-lock-guard.mjs";
 
 const MAX_LOG_BYTES = 10 * 1024 * 1024;
 const MAX_LOG_FILES = 5;
@@ -180,11 +181,16 @@ export async function runService(options = {}) {
   };
   const firstSweep = setTimeout(sweepTick, SWEEP_FIRST_CHECK_MS);
   const sweepTimer = setInterval(sweepTick, SWEEP_CHECK_MS);
+  // Brings the database back after a power cut left a stale postmaster.pid (see database-lock-guard.mjs).
+  const stopDatabaseGuard = (options.startDatabaseGuard ?? startDatabaseLockGuard)({
+    env, dataRoot: config.dataRoot, log: (level, text) => writeStructured(log, level, text),
+  });
 
   const stop = async (signal = "SIGTERM") => {
     stopping = true;
     clearTimeout(firstSweep);
     clearInterval(sweepTimer);
+    stopDatabaseGuard();
     if (child && !child.killed) child.kill(signal);
     await writeStatus(config.statusFile, { restartCount, lastExit });
   };
@@ -220,6 +226,7 @@ export async function runService(options = {}) {
 
   clearTimeout(firstSweep);
   clearInterval(sweepTimer);
+  stopDatabaseGuard();
   log.end();
 }
 
