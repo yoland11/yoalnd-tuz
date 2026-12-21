@@ -5,6 +5,7 @@ import ts from "typescript";
 import { sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import * as periods from "../src/server/booking-resource-period";
+import { databaseErrorCode } from "../src/server/database-error";
 const dialect = new PgDialect();
 const source = ts.createSourceFile("api.ts", readFileSync("src/server/api.ts", "utf8"), ts.ScriptTarget.Latest, true);
 const handler = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "handleKoshaWorkOrders") as ts.FunctionDeclaration;
@@ -27,7 +28,7 @@ function fixture(busy: boolean) {
     throw Error("Unexpected work-order query " + q);
   };
   const database = { execute, query: { koshaBookingsTable: { findFirst: async () => ({ id: 7, eventDate: "2026-10-22", customerName: "عميل" }) }, staffTable: { findFirst: async () => ({ id: 3, isActive: true, permissions: ["koshas"] }) } }, transaction: async (run: any) => { const before = writes; active = true; try { return await run({ execute }); } catch (cause) { writes = before; throw cause; } finally { active = false; } } };
-  const context: any = { db: database, sql, eq: () => ({}), and: () => ({}), staffTable: { id: "id", isActive: "active" }, koshaBookingsTable: { id: "id" },
+  const context: any = { db: database, sql, databaseErrorCode, eq: () => ({}), and: () => ({}), staffTable: { id: "id", isActive: "active" }, koshaBookingsTable: { id: "id" },
     lockBookingExecutionTeam: (periods as any).lockBookingExecutionTeam, body: async (req: any) => req.payload, deny: () => null,
     nullableText: (value: any) => value ?? null, koshatWorkOrderNumber: () => "KO-7", erpActorFromAdmin: () => ({ id: 1 }),
     addEntityTimeline: async () => {}, logAdminActivity: async () => {}, loadKoshatWorkOrder: async () => ({ id: 41 }), recordKoshatWorkOrderEvent: async () => {},
