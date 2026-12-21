@@ -124,6 +124,20 @@ async function testHttps(binary, bundle, home, upstreamPort) {
       assert.equal(JSON.parse(product.body).stock, 8, "the locally served catalog reflects one stock deduction");
       console.log("PASS local-only HTTPS sale, retry without duplicate invoice, and updated PostgreSQL inventory");
 
+      // «إضافة سيارة» with a plate that is already registered must say so (409), not «تعذر إكمال العملية» (500).
+      const vehicleRequest = {
+        method: "POST",
+        headers: { cookie, origin: base, "content-type": "application/json" },
+        body: JSON.stringify({ name: "TEST كيا حمل", plateNumber: `TEST-${randomUUID().slice(0, 8)}`, manufacturer: "كوريا", model: "2020",
+          manufactureYear: 2020, color: "ابيض", vehicleType: "car", odometerKm: 0, purchaseDate: "2026-12-16", purchasePrice: 20051500, status: "available" }),
+      };
+      const vehicle = await tlsCall(`${base}/api/admin/enterprise/vehicles`, agent, vehicleRequest);
+      assert.equal(vehicle.status, 201, `packaged vehicle save: ${vehicle.body}`);
+      const samePlate = await tlsCall(`${base}/api/admin/enterprise/vehicles`, agent, vehicleRequest);
+      assert.equal(samePlate.status, 409, `a second car with the same plate is refused with its reason: ${samePlate.body}`);
+      assert.match(samePlate.body, /رقم اللوحة مستخدم مسبقاً/, "the refusal names the duplicate plate");
+      console.log("PASS a car saves once; the same plate again answers «رقم اللوحة مستخدم مسبقاً» instead of a server error");
+
       const logout = await tlsCall(`${base}/api/admin/auth/logout`, agent, {
         method: "POST", headers: { cookie, origin: base },
       });

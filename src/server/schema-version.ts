@@ -1,3 +1,4 @@
+import { databaseErrorCode } from "./database-error";
 import { db } from "@workspace/db";
 import { sql } from "drizzle-orm";
 
@@ -29,7 +30,7 @@ export async function assertCurrentSchema(): Promise<void> {
         }
       } catch (error: any) {
         if (error instanceof SchemaOutdatedError) throw error;
-        if (error?.code === "42P01" || error?.code === "42703")
+        if (databaseErrorCode(error) === "42P01" || databaseErrorCode(error) === "42703")
           throw new SchemaOutdatedError();
         throw error;
       }

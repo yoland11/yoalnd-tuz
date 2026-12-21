@@ -1,3 +1,4 @@
+import { databaseErrorCode } from "./database-error";
 import { createHash, randomBytes } from "node:crypto";
 import { and, desc, eq, inArray, lte, or, sql } from "drizzle-orm";
 import {
@@ -168,7 +169,7 @@ export async function createPrintAgent(input: { name: string; agentId?: string; 
     }).returning();
     return { agent, registrationToken };
   } catch (error: any) {
-    if (error?.code === "23505") throw new RemotePrintError(409, "CONFLICT", "معرّف جهاز الطباعة مستخدم مسبقاً.");
+    if (databaseErrorCode(error) === "23505") throw new RemotePrintError(409, "CONFLICT", "معرّف جهاز الطباعة مستخدم مسبقاً.");
     throw error;
   }
 }
@@ -402,7 +403,7 @@ export async function enqueueSalesInvoicePrint(input: { actor: RemotePrintActor;
     }).returning();
     return { job, duplicate: false };
   } catch (error: any) {
-    if (error?.code === "23505") {
+    if (databaseErrorCode(error) === "23505") {
       const job = await db.query.printJobsTable.findFirst({ where: eq(printJobsTable.idempotencyKey, input.idempotencyKey) });
       if (job) return { job, duplicate: true };
       throw new RemotePrintError(409, "CONFLICT", "تعذر إنشاء مهمة طباعة مكررة.");

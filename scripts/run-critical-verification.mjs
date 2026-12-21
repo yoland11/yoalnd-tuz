@@ -84,6 +84,7 @@ const steps = [
   ["Image upload recovers from a stale saved session", "pnpm", ["run", "test:image-upload-resume"]],
   ["Server checks recover after the database restarts", "pnpm", ["run", "test:cached-checks-retry"]],
   ["Database comes back after a power cut left a stale lock", "pnpm", ["run", "test:database-lock-guard"]],
+  ["Duplicates answer their own message, not a server error", "pnpm", ["run", "test:database-error-codes"]],
   ["Services added to a saved booking", "pnpm", ["run", "test:booking-add-services"]],
   ["Booking invoice lists every part of the booking", "pnpm", ["run", "test:booking-invoice-lines"]],
   ["Opening intro: public pages only, once per visit, skippable", "pnpm", ["run", "test:site-intro"]],

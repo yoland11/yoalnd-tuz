@@ -1,3 +1,4 @@
+import { databaseErrorCode } from "./database-error";
 import {
   SASH_TYPES,
   combineSashName,
@@ -1982,7 +1983,7 @@ export async function createOrder(raw: unknown, user?: GraduationAdminUser | nul
   }
   return { order, invoice, orderNo, customer };
   }).catch(async (cause) => {
-    if (idempotencyToken && (cause as { code?: string } | null)?.code === "23505") {
+    if (idempotencyToken && databaseErrorCode(cause) === "23505") {
       const replay = await previouslySaved();
       if (replay) return { replay };
     }

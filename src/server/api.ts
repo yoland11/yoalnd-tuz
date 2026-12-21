@@ -1,3 +1,4 @@
+import { databaseErrorCode, databaseErrorConstraint } from "./database-error";
 import { pool as accountingReadPool } from "@workspace/db";
 import { parseBookFilters, readAccountingBooks } from "@/server/accounting-books";
 import { availableCustomerCreditSql } from "@/server/customer-credit";
@@ -18235,14 +18236,14 @@ async function handleOrders(req: NextRequest, parts: string[]) {
         stack: err instanceof Error ? err.stack : undefined,
       });
       if (err instanceof CheckoutError) return error(err.message, err.status);
-      if (err?.code === "23503")
+      if (databaseErrorCode(err) === "23503")
         return error("تعذر حفظ الطلب بسبب منتج أو عميل غير موجود", 409);
-      if (err?.code === "23505")
+      if (databaseErrorCode(err) === "23505")
         return error(
           "تعذر إنشاء الطلب المكرر. حدّث الصفحة ثم حاول مرة أخرى",
           409,
         );
-      if (err?.code === "23514")
+      if (databaseErrorCode(err) === "23514")
         return error("البيانات المالية للطلب غير صالحة", 422);
       return error("فشل حفظ البيانات. لم يتم إنشاء أي طلب", 500);
     }
@@ -19715,8 +19716,8 @@ function staffUsername(value: unknown): string {
 
 function isUniqueViolation(err: any, constraint?: string): boolean {
   return (
-    err?.code === "23505" &&
-    (!constraint || String(err?.constraint ?? "").includes(constraint))
+    databaseErrorCode(err) === "23505" &&
+    (!constraint || String(databaseErrorConstraint(err) ?? "").includes(constraint))
   );
 }
 
@@ -21377,7 +21378,7 @@ async function handleAdminKoshas(
         );
         return json(await formatKoshaPackage(row, true), 201);
       } catch (err: any) {
-        if (err?.code === "23505")
+        if (databaseErrorCode(err) === "23505")
           return error("اسم أو رابط الباقة مستخدم مسبقاً", 409);
         if (String(err?.message ?? "").includes("غير موجود"))
           return error(err.message, 400);
@@ -21449,7 +21450,7 @@ async function handleAdminKoshas(
           );
           return json(await formatKoshaPackage(row, true));
         } catch (err: any) {
-          if (err?.code === "23505")
+          if (databaseErrorCode(err) === "23505")
             return error("اسم أو رابط الباقة مستخدم مسبقاً", 409);
           if (String(err?.message ?? "").includes("غير موجود"))
             return error(err.message, 400);
@@ -21562,7 +21563,7 @@ async function handleAdminKoshas(
         );
         return json(formatKoshaOptionProduct(row, config.type), 201);
       } catch (err: any) {
-        if (err?.code === "23505")
+        if (databaseErrorCode(err) === "23505")
           return error(`اسم ${config.title} مستخدم مسبقاً`, 409);
         throw err;
       }
@@ -21593,7 +21594,7 @@ async function handleAdminKoshas(
         );
         return json(formatKoshaOptionProduct(row, config.type));
       } catch (err: any) {
-        if (err?.code === "23505")
+        if (databaseErrorCode(err) === "23505")
           return error(`اسم ${config.title} مستخدم مسبقاً`, 409);
         throw err;
       }
@@ -21654,7 +21655,7 @@ async function handleAdminKoshas(
         });
         return json(row, 201);
       } catch (err: any) {
-        if (err?.code === "23505")
+        if (databaseErrorCode(err) === "23505")
           return error(`اسم ${title} مستخدم مسبقاً`, 409);
         throw err;
       }
@@ -21684,7 +21685,7 @@ async function handleAdminKoshas(
         });
         return json(row);
       } catch (err: any) {
-        if (err?.code === "23505")
+        if (databaseErrorCode(err) === "23505")
           return error(`اسم ${title} مستخدم مسبقاً`, 409);
         throw err;
       }
@@ -21762,7 +21763,7 @@ async function handleAdminKoshas(
         );
         return json(row, 201);
       } catch (err: any) {
-        if (err?.code === "23505") return error("اسم القسم مستخدم مسبقاً", 409);
+        if (databaseErrorCode(err) === "23505") return error("اسم القسم مستخدم مسبقاً", 409);
         throw err;
       }
     }
@@ -21804,7 +21805,7 @@ async function handleAdminKoshas(
         );
         return json(row);
       } catch (err: any) {
-        if (err?.code === "23505") return error("اسم القسم مستخدم مسبقاً", 409);
+        if (databaseErrorCode(err) === "23505") return error("اسم القسم مستخدم مسبقاً", 409);
         throw err;
       }
     }
@@ -25343,7 +25344,7 @@ async function handleEnterpriseAdmin(
         );
         return json(row, 201);
       } catch (err: any) {
-        if (err?.code === "23505") return error("رمز الفرع مستخدم مسبقاً", 409);
+        if (databaseErrorCode(err) === "23505") return error("رمز الفرع مستخدم مسبقاً", 409);
         throw err;
       }
     }
@@ -25479,7 +25480,7 @@ async function handleEnterpriseAdmin(
         );
         return json(row, 201);
       } catch (err: any) {
-        if (err?.code === "23505")
+        if (databaseErrorCode(err) === "23505")
           return error("رقم اللوحة مستخدم مسبقاً", 409);
         throw err;
       }
@@ -26504,7 +26505,7 @@ async function handleEnterpriseAdmin(
         }
         return json(row, method === "POST" ? 201 : 200);
       } catch (err: any) {
-        if (err?.code === "23505")
+        if (databaseErrorCode(err) === "23505")
           return error("الرقم التسلسلي مستخدم لقطعة أخرى", 409);
         throw err;
       }
@@ -40997,7 +40998,7 @@ async function handleProductBundles(req: NextRequest, parts: string[]) {
   } catch (cause: any) {
     if (cause instanceof CheckoutError)
       return error(cause.message, cause.status);
-    if (cause?.code === "23505") return error("رمز العرض مستخدم مسبقاً", 409);
+    if (databaseErrorCode(cause) === "23505") return error("رمز العرض مستخدم مسبقاً", 409);
     throw cause;
   }
 }
@@ -41290,7 +41291,7 @@ async function handleKoshaWorkOrders(
         );
       });
     } catch (err: any) {
-      if (err?.code === "23505")
+      if (databaseErrorCode(err) === "23505")
         return error("يوجد أمر عمل مرتبط بهذا الحجز بالفعل", 409);
       throw err;
     }
@@ -50445,7 +50446,7 @@ async function handleAdmin(
         clearStoreCategoriesCache();
         return json(formatCategory(row), 201);
       } catch (err: any) {
-        if (err?.code === "23505") return error("السلاج مكرر", 409);
+        if (databaseErrorCode(err) === "23505") return error("السلاج مكرر", 409);
         throw err;
       }
     }
@@ -50515,7 +50516,7 @@ async function handleAdmin(
         clearStoreCategoriesCache();
         return json(formatCategory(row));
       } catch (err: any) {
-        if (err?.code === "23505") return error("السلاج مكرر", 409);
+        if (databaseErrorCode(err) === "23505") return error("السلاج مكرر", 409);
         throw err;
       }
     }
@@ -51342,7 +51343,7 @@ async function handleAdmin(
         });
         return json(couponToJson(row), 201);
       } catch (err: any) {
-        if (err?.code === "23505")
+        if (databaseErrorCode(err) === "23505")
           return error("كود الكوبون مستخدم مسبقاً", 409);
         throw err;
       }
@@ -58205,7 +58206,7 @@ async function handleSalesInvoices(
           createdFromInvoice = true;
           matchMethod = "manual";
         } catch (err: any) {
-          if (err?.code === "23505") {
+          if (databaseErrorCode(err) === "23505") {
             const candidates = await salesInvoiceCustomerCandidates(phone);
             await notifyMainManagers({
               type: "sales_invoice_customer_duplicate_risk",
@@ -60407,7 +60408,7 @@ async function deleteSalesInvoice(
         financialActor(auth),
       );
     } catch (err) {
-      if ((err as any)?.code === "23503")
+      if (databaseErrorCode(err) === "23503")
         throw fail("يوجد ارتباط يمنع حذف الفاتورة", 409);
       throw fail("تعذر عكس القيود المحاسبية", 422);
     }
@@ -60485,7 +60486,7 @@ async function deleteSalesInvoice(
     });
   } catch (err: any) {
     // A foreign-key link elsewhere still points at this invoice.
-    const code = err?.code;
+    const code = databaseErrorCode(err);
     const arabic: string =
       err?.arabic ??
       (code === "23503"
@@ -73525,7 +73526,7 @@ async function handleCompanyLoans(req: NextRequest, parts: string[], section: st
     }); } catch (cause: any) {
       // A retry can race after the row lock; the durable unique key remains
       // authoritative and returns the already-created approval request.
-      if (cause?.code === "23505") {
+      if (databaseErrorCode(cause) === "23505") {
         const [existing] = await db.select().from(companyLoanRepaymentsTable)
           .where(eq(companyLoanRepaymentsTable.idempotencyKey, data.idempotencyKey)).limit(1);
         if (existing) return json({ ...existing, alreadySubmitted: true });
@@ -78513,7 +78514,7 @@ export async function handleApi(req: NextRequest, rawParts: string[] = []) {
         if (cause instanceof AccountingChartError) return error(cause.message, cause.status, { requestId, headers });
         if (cause instanceof AccountingPeriodConflict) return error(cause.message, 409, { requestId, headers });
         console.error("Accounting endpoint failed", { requestId, actorId: auth.id, path: req.nextUrl.pathname, error: safeServerError(cause) });
-        if (accountingPeriods && (cause as { code?: string })?.code === "42P01") {
+        if (accountingPeriods && databaseErrorCode(cause) === "42P01") {
           return error("تبويب الإغلاق المحاسبي يحتاج ترحيل قاعدة البيانات الخاص بالفترات.", 503, { code: "DATABASE_ERROR", requestId, headers });
         }
         return error("تعذّر إكمال العملية المحاسبية. راجع سجل الخادم باستخدام رقم الطلب.", 500, { code: "DATABASE_ERROR", requestId, headers });
@@ -78917,7 +78918,7 @@ export async function handleApi(req: NextRequest, rawParts: string[] = []) {
     const requestId = makeRequestId(req.headers.get("x-request-id"));
     const missingCompanyLoansSchema =
       req.nextUrl.pathname.startsWith("/api/admin/loans") &&
-      ((err as any)?.code === "42P01" ||
+      (databaseErrorCode(err) === "42P01" ||
         /relation\s+"?(company_loans|company_loan_repayments)"?\s+does not exist/i.test(
           err instanceof Error ? err.message : "",
         ));
@@ -78956,7 +78957,7 @@ export async function handleApi(req: NextRequest, rawParts: string[] = []) {
         retryable: mappedError.retryable,
       });
     if (req.method === "POST" && req.nextUrl.pathname === "/api/orders") {
-      const code = (err as any)?.code;
+      const code = databaseErrorCode(err);
       if (code === "23503")
         return error("تعذر حفظ الطلب بسبب منتج أو عميل غير موجود", 409);
       if (code === "23505")
