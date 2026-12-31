@@ -255,6 +255,8 @@ import {
 } from "@/server/production-env";
 import { safeServerError } from "@/server/safe-server-log";
 import { customerFollowupRoute } from "@/server/customer-followup-route";
+import { aiCustomerServiceRoute } from "@/server/ai-cs-route";
+import type { AiCsActor } from "@/lib/ai-customer-service";
 import { recordOccasionFollowups, sweepOccasionFollowups } from '@/server/event-followup-operations';
 import { sweepEventCampaigns } from '@/server/event-messaging';
 import { CustomerFollowupError, completeFollowupConversion, resolveFollowupBookingCustomer } from "@/server/customer-followups";
@@ -1321,6 +1323,10 @@ export const ALL_PERMISSIONS = [
   "bouquet.preview.manage",
   "bouquet.prices.manage",
   "bouquet.stock.manage",
+  // AJN AI customer service centre (/admin/ai-customer-service).
+  "ai_cs.view",
+  "ai_cs.reply",
+  "ai_cs.manage",
 ] as const;
 export type Permission = (typeof ALL_PERMISSIONS)[number];
 
@@ -41615,6 +41621,19 @@ async function handleKoshaWorkOrders(
   return error("المسار غير موجود", 404);
 }
 
+function aiCustomerServiceActor(auth: AdminUser): AiCsActor {
+  const manage = hasPermission(auth, "ai_cs.manage");
+  const reply = manage || hasPermission(auth, "ai_cs.reply");
+  return {
+    id: auth.id,
+    name: auth.fullName || auth.username,
+    role: auth.role,
+    canManage: manage,
+    canReply: reply,
+    canView: reply || hasPermission(auth, "ai_cs.view"),
+  };
+}
+
 function followupActor(auth: AdminUser): FollowupActor {
   return { id: auth.id, role: auth.role, permissions: Array.isArray(auth.permissions) ? auth.permissions : [],
     canBook: hasPermission(auth, "orders") && hasPermission(auth, "bookings"),
@@ -41633,6 +41652,11 @@ async function handleAdmin(
   if (section === "customer-followups") {
     const auth = await getAdminUser(req);
     return customerFollowupRoute(req, parts.slice(2), auth ? followupActor(auth) : null, db);
+  }
+
+  if (section === "ai-customer-service") {
+    const auth = await getAdminUser(req);
+    return aiCustomerServiceRoute(req, parts.slice(2), auth ? aiCustomerServiceActor(auth) : null, db);
   }
 
   if (section === "rental-orders" && parts[2] === "equipment") {
@@ -78422,7 +78446,7 @@ export async function handleApi(req: NextRequest, rawParts: string[] = []) {
   // Feature storage has an isolated migration. Reading reminders or writing a
   // followup must not run unrelated customer/financial backfills on cold start.
   const isCustomerFollowupRequest =
-    root === "admin" && parts[1] === "customer-followups";
+    root === "admin" && (parts[1] === "customer-followups" || parts[1] === "ai-customer-service");
   const isHealthCheck =
     req.method === "GET" && (!root || root === "healthz");
   const exposeAuthDiagnostics =

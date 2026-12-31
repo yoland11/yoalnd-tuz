@@ -371,6 +371,9 @@ export const ALL_PERMISSIONS = [
   "bouquet.preview.manage",
   "bouquet.prices.manage",
   "bouquet.stock.manage",
+  "ai_cs.view",
+  "ai_cs.reply",
+  "ai_cs.manage",
 ] as const;
 export type Permission = (typeof ALL_PERMISSIONS)[number];
 
@@ -416,6 +419,9 @@ export const PERMISSION_LABELS: Record<Permission, string> = {
   "bouquet.preview.manage": "إدارة معاينة الباقات",
   "bouquet.prices.manage": "تعديل أسعار الباقات",
   "bouquet.stock.manage": "تعديل مخزون الباقات",
+  "ai_cs.view": "عرض مركز خدمة الزبائن الذكي",
+  "ai_cs.reply": "الرد على الزبائن واعتماد ردود المساعد",
+  "ai_cs.manage": "إدارة وتدريب المساعد الذكي واعتماد الحجوزات",
   research: "إدارة مركز الأبحاث",
   "research.view": "عرض مركز الأبحاث",
   "research.create": "إنشاء طلب بحث",

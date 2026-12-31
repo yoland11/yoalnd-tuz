@@ -84,6 +84,7 @@ const DocumentScannerPage = lazy(() => import("./document-scanner"));
 const DocumentLibraryPage = lazy(() => import("./document-library"));
 const CustomersPage = lazy(() => import("./customers"));
 const CustomerFollowupsPage = lazy(() => import("./customer-followups"));
+const AiCustomerServicePage = lazy(() => import("./ai-customer-service"));
 const LoyaltyPage = lazy(() => import("./loyalty"));
 const CrewsPage = lazy(() => import("./crews"));
 const StaffPage = lazy(() => import("./staff"));
@@ -951,6 +952,13 @@ export default function Admin() {
             )}
           </Route>
           <Route path="/admin/customer-followups"><CustomerFollowupsPage /></Route>
+          <Route path="/admin/ai-customer-service">
+            {() => (
+              <Guard me={me} anyPerm={["ai_cs.view", "ai_cs.reply", "ai_cs.manage"]}>
+                <AiCustomerServicePage />
+              </Guard>
+            )}
+          </Route>
           <Route path="/admin/customers">
             {() => (
               <Guard me={me} perm="customers">
