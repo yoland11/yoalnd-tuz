@@ -25,7 +25,7 @@
 
 | الجزء | الملفات |
 |---|---|
-| قاعدة البيانات (ترحيل إضافي معزول) | `lib/db/migrations/0145_ai_customer_service.sql`، فيه 12 جدولاً جديداً كلها `ai_cs_*` |
+| قاعدة البيانات (ترحيل إضافي معزول) | `lib/db/migrations/0148_ai_customer_service.sql`، فيه 12 جدولاً جديداً كلها `ai_cs_*` |
 | القواعد المشتركة والحجز | `src/lib/ai-customer-service.ts`، `src/lib/ai-cs-booking.ts` |
 | Meta Instagram API (قراءة وإرسال) | `src/server/ai-cs-meta.ts` |
 | Claude API | `src/server/ai-cs-claude.ts`، `src/server/ai-cs-prompt.ts` |
@@ -63,7 +63,7 @@
 2. من PowerShell بصلاحية Administrator داخل مجلد المشروع، ضع `DATABASE_URL` الموجود في `C:\AJN-ERP\Config\ajn-server.env` كمتغير لهذه النافذة فقط، ثم:
 
 ```powershell
-$env:AJN_MIGRATION_FILE = 'lib/db/migrations/0145_ai_customer_service.sql'
+$env:AJN_MIGRATION_FILE = 'lib/db/migrations/0148_ai_customer_service.sql'
 corepack pnpm run schema:apply
 ```
 

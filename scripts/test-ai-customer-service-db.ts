@@ -49,7 +49,7 @@ await owner.query(`
   CREATE TABLE kosha_bookings (id serial PRIMARY KEY, kosha_id integer, tracking_code varchar(40), customer_id integer, event_date text, status varchar(30) NOT NULL DEFAULT 'new', total_amount numeric(14,2) NOT NULL DEFAULT 0, package_name text, archived_at timestamp);
   CREATE TABLE qr_tokens (id serial PRIMARY KEY, entity_type varchar(30) NOT NULL, entity_id integer NOT NULL, token varchar(80) NOT NULL UNIQUE);
 `);
-await owner.query(readFileSync("lib/db/migrations/0145_ai_customer_service.sql", "utf8"));
+await owner.query(readFileSync("lib/db/migrations/0148_ai_customer_service.sql", "utf8"));
 await owner.query(`
   INSERT INTO staff (username, full_name) VALUES ('manager', 'مدير الاختبار'), ('agent', 'موظفة الرد');
   INSERT INTO kosha_packages (name, price, features) VALUES ('باقة الحنة الذهبية', 250000, '["كوشة","إضاءة"]');

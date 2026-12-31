@@ -1,6 +1,6 @@
 /**
  * AJN AI customer service — PostgreSQL access. All statements target the
- * isolated ai_cs_* tables from migration 0145, plus read-only lookups of the
+ * isolated ai_cs_* tables from migration 0148, plus read-only lookups of the
  * existing catalog, customers and bookings. The only writes outside ai_cs_*
  * made here are rows in the existing admin_activity_logs (audit) and
  * notifications tables, exactly as other AJN modules write them. Real bookings
@@ -71,7 +71,7 @@ export function storageError(error: unknown): never {
   if (error instanceof AiCsError) throw error;
   const code = (error as any)?.code ?? (error as any)?.cause?.code;
   if (code === "42P01" || code === "42703")
-    throw new AiCsError(503, "AI_CS_SCHEMA_UNAVAILABLE", "مركز خدمة الزبائن الذكي غير مهيأ بعد: طبّق ترحيل قاعدة البيانات 0145", true);
+    throw new AiCsError(503, "AI_CS_SCHEMA_UNAVAILABLE", "مركز خدمة الزبائن الذكي غير مهيأ بعد: طبّق ترحيل قاعدة البيانات 0148", true);
   if (code === "40P01" || code === "40001")
     throw new AiCsError(503, "AI_CS_RETRY", "تزامن طلب آخر مع الحفظ؛ أعد المحاولة", true);
   if (code === "23505") throw new AiCsError(409, "AI_CS_DUPLICATE", "تمت معالجة هذا الطلب مسبقاً");
@@ -105,7 +105,7 @@ export function mapSettings(r: any): AiCsSettings {
 
 export async function readSettings(ex: AiCsExecutor): Promise<AiCsSettings> {
   const r = await one(ex, sql`SELECT * FROM ai_cs_settings WHERE id = 1`);
-  if (!r) throw new AiCsError(503, "AI_CS_SCHEMA_UNAVAILABLE", "إعدادات المساعد غير موجودة: طبّق ترحيل 0145", true);
+  if (!r) throw new AiCsError(503, "AI_CS_SCHEMA_UNAVAILABLE", "إعدادات المساعد غير موجودة: طبّق ترحيل 0148", true);
   return mapSettings(r);
 }
 

@@ -421,8 +421,8 @@ await test("route boundary: 401 without session, 403 without ai_cs permissions, 
   assert.ok(payload.requestId);
 });
 
-await test("migration 0145 is isolated, additive and private", () => {
-  const migration = readFileSync("lib/db/migrations/0145_ai_customer_service.sql", "utf8");
+await test("migration 0148 is isolated, additive and private", () => {
+  const migration = readFileSync("lib/db/migrations/0148_ai_customer_service.sql", "utf8");
   assert.equal(isDestructiveMigrationSql(migration), false);
   const tables = [...migration.matchAll(/CREATE TABLE IF NOT EXISTS "([a-z_]+)"/g)].map((m) => m[1]);
   assert.ok(tables.length >= 12);
