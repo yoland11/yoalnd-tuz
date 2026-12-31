@@ -10,7 +10,9 @@ import { readFileSync } from "node:fs";
 import pg from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { sql } from "drizzle-orm";
-import { ingestInstagramWebhook, processDueJobs } from "../src/server/ai-cs-pipeline";
+import { shortBookingNumber } from "../src/lib/booking-number";
+import { bookRequest, type AiCsBookingCreator } from "../src/server/ai-cs-booking";
+import { ingestInstagramWebhook, pollInstagramInboxes, processDueJobs } from "../src/server/ai-cs-pipeline";
 import { aiCustomerServiceRoute } from "../src/server/ai-cs-route";
 import { listConversations, readSettings, reports } from "../src/server/ai-cs-store";
 // @ts-expect-error shared fail-closed JavaScript database guard
@@ -43,8 +45,8 @@ await owner.query(`
   CREATE TABLE album_catalog_options (id serial PRIMARY KEY, kind varchar(20) NOT NULL, label text NOT NULL, default_price numeric(14,2) NOT NULL DEFAULT 0, is_active boolean NOT NULL DEFAULT true, sort_order integer NOT NULL DEFAULT 0);
   CREATE TABLE services (id serial PRIMARY KEY, name_ar text NOT NULL, description_ar text, type varchar(50) NOT NULL DEFAULT 'x', is_active boolean NOT NULL DEFAULT true, sort_order integer NOT NULL DEFAULT 0);
   CREATE TABLE gallery_items (id serial PRIMARY KEY, media_url text NOT NULL, title text, title_ar text, category varchar(50) NOT NULL DEFAULT 'general', media_type varchar(10) NOT NULL DEFAULT 'image', is_active boolean NOT NULL DEFAULT true, customer_visible boolean NOT NULL DEFAULT true, status varchar(20) NOT NULL DEFAULT 'published', is_featured boolean NOT NULL DEFAULT false, display_order integer NOT NULL DEFAULT 0, deleted_at timestamp, archived_at timestamp);
-  CREATE TABLE service_orders (id serial PRIMARY KEY, service_id integer, tracking_code varchar(40), qr_token varchar(80), customer_id integer, event_date text, status varchar(30) NOT NULL DEFAULT 'pending', total_amount numeric(10,2) NOT NULL DEFAULT 0, archived_at timestamp);
-  CREATE TABLE kosha_bookings (id serial PRIMARY KEY, tracking_code varchar(40), customer_id integer, event_date text, status varchar(30) NOT NULL DEFAULT 'new', total_amount numeric(14,2) NOT NULL DEFAULT 0, package_name text, archived_at timestamp);
+  CREATE TABLE service_orders (id serial PRIMARY KEY, service_id integer, tracking_code varchar(40), qr_token varchar(80), customer_id integer, event_date text, status varchar(30) NOT NULL DEFAULT 'pending', total_amount numeric(10,2) NOT NULL DEFAULT 0, custom_fields jsonb, archived_at timestamp);
+  CREATE TABLE kosha_bookings (id serial PRIMARY KEY, kosha_id integer, tracking_code varchar(40), customer_id integer, event_date text, status varchar(30) NOT NULL DEFAULT 'new', total_amount numeric(14,2) NOT NULL DEFAULT 0, package_name text, archived_at timestamp);
   CREATE TABLE qr_tokens (id serial PRIMARY KEY, entity_type varchar(30) NOT NULL, entity_id integer NOT NULL, token varchar(80) NOT NULL UNIQUE);
 `);
 await owner.query(readFileSync("lib/db/migrations/0145_ai_customer_service.sql", "utf8"));
@@ -52,6 +54,7 @@ await owner.query(`
   INSERT INTO staff (username, full_name) VALUES ('manager', 'مدير الاختبار'), ('agent', 'موظفة الرد');
   INSERT INTO kosha_packages (name, price, features) VALUES ('باقة الحنة الذهبية', 250000, '["كوشة","إضاءة"]');
   INSERT INTO products (name, name_ar, price, item_type, service_unit) VALUES ('Henna favours', 'توزيعات حنة تركية 50 قطعة', 15000, 'service', 'طقم');
+  INSERT INTO koshas (name, price) VALUES ('كوشة الورد', 400000);
   INSERT INTO services (name_ar, description_ar) VALUES ('التصوير الفوتوغرافي', 'تصوير أعراس وخطوبة وحنة');
   INSERT INTO gallery_items (media_url, title_ar, category) VALUES ('https://cdn.ajn.test/kosha-1.jpg', 'كوشة حنة', 'kosha');
   INSERT INTO kosha_bookings (tracking_code, event_date, status) VALUES ('AJN-KOSHA-0007', '2027-02-14', 'confirmed');
@@ -94,6 +97,25 @@ const claudeScript: Array<(body: any) => any> = [];
 const claudeSystems: string[] = [];
 const metaSends: any[] = [];
 let metaFailNext = 0;
+let whileClaudeWrites: (() => Promise<void>) | null = null;
+/** Instagram's side of the polled inbox: conversation id → messages. */
+const inbox = new Map<string, Array<{ id: string; from: string; to: string; message: string; at: number }>>();
+let inboxFailure: { status: number; code: number } | null = null;
+let tokenOwner = { id: "17841400000000001", username: "alijan.nehad" };
+const graphCalls: string[] = [];
+const isoTime = (at: number) => new Date(at).toISOString().replace(/\.\d+Z$/, "+0000");
+function readInbox(target: string) {
+  const { pathname, searchParams } = new URL(target);
+  const path = pathname.split("/").slice(2).join("/");
+  graphCalls.push(path);
+  if (inboxFailure) return Response.json({ error: { code: inboxFailure.code } }, { status: inboxFailure.status });
+  if (path === "me") return Response.json({ id: "app-1", user_id: tokenOwner.id, username: tokenOwner.username });
+  if (path === "me/conversations") return Response.json({ data: [...inbox].map(([id, list]) => ({ id, updated_time: isoTime(Math.max(...list.map((m) => m.at))) })).reverse() });
+  if (searchParams.get("fields") === "messages") return Response.json({ messages: { data: inbox.get(path)!.map((m) => ({ id: m.id, created_time: isoTime(m.at) })).reverse() } });
+  if (path === "gone") return Response.json({ error: { code: 100 } }, { status: 400 });
+  const message = [...inbox.values()].flat().find((m) => m.id === path)!;
+  return Response.json({ id: message.id, created_time: isoTime(message.at), from: { id: message.from }, to: { data: [{ id: message.to }] }, message: message.message });
+}
 let outId = 0;
 globalThis.fetch = (async (input: any, init: any = {}) => {
   const target = String(input);
@@ -102,6 +124,7 @@ globalThis.fetch = (async (input: any, init: any = {}) => {
     claudeSystems.push(body.system);
     const next = claudeScript.shift();
     assert.ok(next, "unexpected Claude call");
+    await whileClaudeWrites?.();
     return new Response(JSON.stringify({ content: next(body), usage: { input_tokens: 1200, output_tokens: 150 } }), { status: 200 });
   }
   if (target.startsWith("https://graph.instagram.com/") && init.method === "POST") {
@@ -112,12 +135,13 @@ globalThis.fetch = (async (input: any, init: any = {}) => {
     metaSends.push({ url: target, body: JSON.parse(init.body), auth: init.headers.Authorization });
     return new Response(JSON.stringify({ recipient_id: "x", message_id: `mid.out.${++outId}` }), { status: 200 });
   }
+  if (/\/(?:me|conv-|msg-|gone)/.test(new URL(target).pathname)) return readInbox(target);
   if (target.startsWith("https://graph.instagram.com/")) return new Response(JSON.stringify({ name: "زبونة تجريبية", username: "test.customer" }), { status: 200 });
   throw new Error(`unexpected network call ${target}`);
 }) as typeof fetch;
 
 const compose = (input: Record<string, unknown>) => () => [
-  { type: "tool_use", id: "c1", name: "compose_reply", input: { language: "ar", classification: "price_inquiry", needs_human: false, lead: {}, catalog_refs: [], gallery_refs: [], wants_booking_request: false, summary: "استفسار", ...input } },
+  { type: "text", text: JSON.stringify({ language: "ar", classification: "price_inquiry", needs_human: false, lead: {}, catalog_refs: [], gallery_refs: [], wants_booking_request: false, booking_items: [], booking_confirmed: false, summary: "استفسار", ...input }) },
 ];
 let mid = 0;
 const inbound = (from: string, text: string, at = Date.now()) => ({
@@ -128,16 +152,30 @@ const echo = (to: string, messageId: string, text: string) => ({
   object: "instagram",
   entry: [{ id: "17841400000000001", messaging: [{ sender: { id: "17841400000000001" }, recipient: { id: to }, timestamp: Date.now(), message: { mid: messageId, text, is_echo: true } }] }],
 });
-const manager = { id: 1, name: "مدير الاختبار", role: "admin", canView: true, canReply: true, canManage: true };
-const agent = { id: 2, name: "موظفة الرد", role: "employee", canView: true, canReply: true, canManage: false };
+const manager = { id: 1, name: "مدير الاختبار", role: "admin", canView: true, canReply: true, canManage: true, canBook: true };
+const agent = { id: 2, name: "موظفة الرد", role: "employee", canView: true, canReply: true, canManage: false, canBook: false };
 const call = async (actor: any, method: string, parts: string[], body?: unknown) => {
   const response = await aiCustomerServiceRoute(
     new Request(`https://ajn.test/api/admin/ai-customer-service/${parts.join("/")}`, { method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) }),
     parts,
     actor,
     db,
+    createBooking,
   );
   return { status: response.status, data: await response.json() };
+};
+/** Stands in for the booking centre's transaction; the real one is covered by test-ai-customer-service-booking-db.ts. */
+const drafts: any[] = [];
+let bookingFailure: Error | null = null;
+const createBooking: AiCsBookingCreator = async (draft, link) => {
+  drafts.push(draft);
+  return db.transaction(async (tx: any) => {
+    const [row] = (await tx.execute(sql`INSERT INTO service_orders (tracking_code, event_date, total_amount, custom_fields) VALUES (${`AJN-T-${draft.requestId}`}, ${draft.eventDate}, ${draft.total}, ${JSON.stringify(draft.customFields)}::jsonb) RETURNING id, tracking_code, total_amount`)).rows;
+    const booking = { id: Number(row.id), trackingCode: row.tracking_code, customerId: null, total: Number(row.total_amount) };
+    await link(tx, booking);
+    if (bookingFailure) throw bookingFailure;
+    return booking;
+  });
 };
 const conversationOf = async (externalUserId: string) =>
   (await q(`SELECT c.* FROM ai_cs_conversations c JOIN ai_cs_contacts ct ON ct.id = c.contact_id WHERE ct.external_user_id = $1`, [externalUserId]))[0];
@@ -292,6 +330,200 @@ try {
     assert.equal((await conversationOf("8000005")).classification, "has_booking");
   });
 
+  const orders = async () => Number((await q(`SELECT count(*) AS n FROM service_orders`))[0].n);
+  const summaryText = "هذا ملخص طلبج: باقة الحنة الذهبية 250,000 دينار، يوم 20/3/2027 بقاعة طوز، باسم هدى كريم. أسجّل الطلب؟";
+  const fullLead = { customer_name: "هدى كريم", phone: "07701234567", event_type: "henna", event_date: "2027-03-20", event_location: "قاعة طوز" };
+  const wants = { wants_booking_request: true, booking_items: [{ ref: "kp:1", quantity: 1 }], requested_date: "2027-03-20", classification: "booking_interest", summary: "تريد باقة الحنة 20 آذار" };
+  const say = async (from: string, text: string, answer: Record<string, unknown>) => {
+    claudeScript.push(compose(answer));
+    await ingestInstagramWebhook(db, inbound(from, text));
+    return processDueJobs(db, { createBooking });
+  };
+  const requestOf = async (from: string) => (await q(`SELECT * FROM ai_cs_booking_requests WHERE conversation_id = $1 ORDER BY id DESC LIMIT 1`, [(await conversationOf(from)).id]))[0];
+
+  await test("automatic booking is off by default: an agreed summary waits for one-click approval, which books once", async () => {
+    await say("8100001", "أريد باقة الحنة 20/3", { reply: summaryText, ...wants, lead: fullLead });
+    assert.equal((await requestOf("8100001")).customer_confirmed, false, "a summary is not an agreement");
+    const before = await orders();
+    await say("8100001", "اي سجلي", { reply: "سجلت طلبج المبدئي والإدارة راح تأكده وياج 🤍", ...wants, booking_confirmed: true, lead: {} });
+    const request = await requestOf("8100001");
+    assert.equal(request.status, "pending");
+    assert.equal(request.customer_confirmed, true);
+    assert.equal(await orders(), before);
+    const listed = (await call(manager, "GET", ["booking-requests"])).data.items.find((r: any) => r.id === request.id);
+    assert.deepEqual(listed.gaps, []);
+    assert.equal((await call(agent, "POST", ["booking-requests", String(request.id), "book"], { version: request.version })).status, 403);
+    const [one, two] = await Promise.all([0, 1].map(() => call(manager, "POST", ["booking-requests", String(request.id), "book"], { version: request.version, sendReceipt: true })));
+    assert.deepEqual([one.status, two.status].sort(), [201, 409], "a double click books once");
+    assert.equal(await orders(), before + 1);
+    const booked = one.status === 201 ? one : two;
+    assert.match(booked.data.invoicePath, /^\/admin\/invoice\/\d+\?type=booking$/);
+    assert.match(metaSends.at(-1).body.message.text, new RegExp(`رقم الحجز: ${booked.data.bookingNumber}`));
+    assert.match(metaSends.at(-1).body.message.text, /250,000/);
+    const approved = (await call(manager, "GET", ["booking-requests"])).data.items;
+    assert.ok(!approved.some((r: any) => r.id === request.id));
+  });
+
+  await test("automatic booking: agreement to a shown price creates one pending booking and sends its receipt", async () => {
+    const current = await readSettings(db);
+    assert.equal(current.autoBooking, false);
+    assert.equal((await call(manager, "POST", ["settings"], { version: current.version, autoBooking: true, confirmLive: true })).status, 200);
+    await say("8100002", "أريد باقة الحنة 20/3", { reply: summaryText, ...wants, lead: fullLead });
+    const before = await orders();
+    const sends = metaSends.length;
+    const run = await say("8100002", "تمام سجل", { reply: "سجلت طلبج المبدئي والإدارة راح تأكده وياج 🤍", ...wants, booking_confirmed: true, lead: {} });
+    assert.equal(run.sent, 1);
+    assert.equal(await orders(), before + 1);
+    const request = await requestOf("8100002");
+    assert.deepEqual([request.status, request.auto_booked, request.booking_source], ["approved", true, "service"]);
+    const [order] = await q(`SELECT * FROM service_orders WHERE id = $1`, [request.booking_id]);
+    assert.equal(order.status, "pending", "management still confirms");
+    assert.equal(Number(order.total_amount), 250000);
+    assert.equal(drafts.at(-1).phone, "9647701234567");
+    assert.equal(drafts.at(-1).customFields.eventType, "henna");
+    assert.equal(metaSends.length, sends + 2, "the reply, then the receipt");
+    assert.match(metaSends.at(-1).body.message.text, new RegExp(shortBookingNumber("service", order.id, order.tracking_code)));
+    await say("8100002", "اي اي سجل", { reply: "طلبج مسجل والإدارة راح تتواصل وياج", ...wants, booking_confirmed: true, lead: {} });
+    assert.equal(await orders(), before + 1, "a repeated yes never books twice");
+    assert.match(claudeSystems.at(-1)!, /طلبات هذا الزبون\n- حجز رقم/, "the assistant knows about the booking");
+    await say("8100002", "أريد نفس الباقة 21/3 هم", { reply: summaryText.replace("20/3", "21/3"), ...wants, requested_date: "2027-03-21", lead: {} });
+    await say("8100002", "اي", { reply: "سجلت طلبج المبدئي", ...wants, requested_date: "2027-03-21", booking_confirmed: true, lead: {} });
+    assert.equal(await orders(), before + 1, "a customer who already has a booking is reviewed by a person");
+    assert.match((await requestOf("8100002")).booking_error, /حجز قادم/);
+  });
+
+  await test("automatic booking stops for a person when a fact, a shown price or a free kosha is missing", async () => {
+    const before = await orders();
+    await say("8100003", "احجزلي باقة الحنة 20/3", { reply: "سجلت طلبج المبدئي", ...wants, booking_confirmed: true, lead: fullLead });
+    assert.equal((await requestOf("8100003")).customer_confirmed, false, "no price was shown before this yes");
+    await say("8100004", "باقة الحنة 20/3", { reply: summaryText, ...wants, lead: { ...fullLead, phone: null } });
+    await say("8100004", "اي", { reply: "سجلت طلبج المبدئي", ...wants, booking_confirmed: true, lead: {} });
+    assert.match((await requestOf("8100004")).booking_error, /رقم موبايل/);
+    await q(`INSERT INTO kosha_bookings (kosha_id, tracking_code, event_date, status) VALUES (1, 'AJN-K-1', '2027-03-20', 'confirmed')`);
+    const rose = { ...wants, booking_items: [{ ref: "k:1", quantity: 1 }] };
+    await say("8100005", "كوشة الورد 20/3", { reply: "ملخص: كوشة الورد 400,000 دينار يوم 20/3/2027. أسجّل؟", ...rose, lead: fullLead });
+    await say("8100005", "اي", { reply: "سجلت طلبج المبدئي", ...rose, booking_confirmed: true, lead: {} });
+    assert.match((await requestOf("8100005")).booking_error, /كوشة الورد عليها حجز/);
+    assert.equal(await orders(), before);
+    const missing = await requestOf("8100004");
+    const completed = await call(manager, "POST", ["booking-requests", String(missing.id), "book"], { version: missing.version, details: { phone: "0770 999 8877" } });
+    assert.equal(completed.status, 201, "staff add the missing phone and book");
+    assert.equal(drafts.at(-1).phone, "9647709998877");
+    assert.equal(completed.data.sent, null, "no receipt unless asked");
+  });
+
+  await test("a failed booking leaves nothing behind and a changed price goes back to staff", async () => {
+    const before = await orders();
+    await say("8100006", "باقة الحنة 20/3", { reply: summaryText, ...wants, lead: fullLead });
+    bookingFailure = new Error("disk full");
+    await say("8100006", "اي", { reply: "سجلت طلبج المبدئي", ...wants, booking_confirmed: true, lead: {} });
+    bookingFailure = null;
+    assert.equal(await orders(), before, "the order rolled back with its link");
+    const request = await requestOf("8100006");
+    assert.equal(request.status, "pending");
+    assert.match(request.booking_error, /تعذر إنشاء الحجز/);
+    await q(`UPDATE kosha_packages SET price = 275000`);
+    await assert.rejects(bookRequest(db, createBooking, request.id, { actor: null }), (e: any) => e.code === "AI_CS_PRICE_CHANGED");
+    const refreshed = await requestOf("8100006");
+    assert.deepEqual([Number(refreshed.estimated_total_iqd), refreshed.customer_confirmed], [275000, false]);
+    assert.equal(await orders(), before);
+    await q(`UPDATE kosha_packages SET price = 250000`);
+  });
+
+  await test("a message that arrives while Claude is writing still gets its own answer, in the right order", async () => {
+    claudeScript.push(compose({ reply: "أهلين وسهلين" }));
+    await ingestInstagramWebhook(db, inbound("8100007", "هلا"));
+    whileClaudeWrites = async () => {
+      whileClaudeWrites = null;
+      await ingestInstagramWebhook(db, inbound("8100007", "عدكم تصوير؟"));
+    };
+    let turns: any[] = [];
+    claudeScript.push((body) => {
+      turns = body.messages;
+      return compose({ reply: "إي عدنا" })();
+    });
+    assert.equal((await processDueJobs(db, { createBooking })).sent, 2);
+    assert.deepEqual(turns.map((t) => [t.role, t.content]), [["user", "هلا"], ["assistant", "أهلين وسهلين"], ["user", "عدكم تصوير؟"]]);
+  });
+
+  await test("server stopped after writing an answer: it is sent once on restart, and not again if Instagram already had it", async () => {
+    for (const [from, delivered] of [["8100008", false], ["8100009", true]] as const) {
+      await ingestInstagramWebhook(db, inbound(from, "هلا"));
+      const conversation = await conversationOf(from);
+      const [question] = await q(`SELECT id FROM ai_cs_messages WHERE conversation_id = $1`, [conversation.id]);
+      await q(`INSERT INTO ai_cs_messages (conversation_id, direction, sender, body, status, reply_to_id) VALUES ($1, 'out', 'ai', 'هلا بيك', 'queued', $2)`, [conversation.id, question.id]);
+      await q(`UPDATE ai_cs_jobs SET status = 'running', attempts = 1, locked_until = now() - interval '1 second' WHERE message_id = $1`, [question.id]);
+      if (delivered) await ingestInstagramWebhook(db, echo(from, `mid.crash.${from}`, "هلا بيك"));
+      const sends = metaSends.length;
+      await processDueJobs(db);
+      assert.equal(metaSends.length, sends + (delivered ? 0 : 1));
+      assert.deepEqual((await outbound(conversation.id)).map((m) => [m.sender, m.status]), [["ai", "sent"]]);
+    }
+  });
+
+  await test("inbox polling: starts from now, reads new messages once, sees the team's own answers", async () => {
+    const poll = () => pollInstagramInboxes(db, { gapMs: 0 });
+    const now = Date.now();
+    inbox.set("conv-old", [{ id: "msg-old", from: "8200001", to: tokenOwner.id, message: "سؤال قديم", at: now - 3_600_000 }]);
+    assert.equal((await poll()).queued, 0, "the first round only marks the starting point");
+    inbox.get("conv-old")!.push({ id: "msg-new", from: "8200001", to: tokenOwner.id, message: "شكد الباقة؟", at: now + 2000 });
+    inbox.set("conv-team", [
+      { id: "msg-q", from: "8200002", to: tokenOwner.id, message: "وين مكانكم؟", at: now + 3000 },
+      { id: "msg-a", from: tokenOwner.id, to: "8200002", message: "بطوز قرب الجسر", at: now + 4000 },
+      { id: "gone", from: "8200002", to: tokenOwner.id, message: "", at: now + 2500 },
+    ]);
+    inbox.set("conv-photo", [{ id: "msg-photo", from: "8200003", to: tokenOwner.id, message: "", at: now + 5000 }]);
+    const second = await poll();
+    assert.deepEqual([second.queued, second.failed], [3, 0]);
+    assert.equal(await conversationOf("8200001").then((c) => q(`SELECT count(*)::int AS n FROM ai_cs_messages WHERE conversation_id = $1`, [c.id])).then((r) => r[0].n), 1, "the old question is not imported");
+    const calls = graphCalls.length;
+    assert.equal((await poll()).queued, 0);
+    assert.ok(graphCalls.slice(calls).every((path) => path.startsWith("me/") || path.startsWith("conv-")), "known messages are not fetched again");
+    let photo = "";
+    claudeScript.push(compose({ reply: "الباقة بـ 250,000 دينار 🤍", catalog_refs: ["kp:1"] }), (body) => ((photo = body.messages.at(-1).content), compose({ reply: "ما أگدر أفتح المرفق، اكتبلي طلبك" })()));
+    const run = await processDueJobs(db);
+    assert.deepEqual([run.sent, run.skipped], [2, 1], "the question a teammate answered gets no second answer");
+    assert.match(photo, /مرفق/);
+    // Our own answer comes back under Instagram's own id.
+    inbox.get("conv-old")!.push({ id: "msg-ours", from: tokenOwner.id, to: "8200001", message: "الباقة بـ 250,000 دينار 🤍", at: Date.now() });
+    await poll();
+    const conversation = await conversationOf("8200001");
+    assert.deepEqual((await outbound(conversation.id)).map((m) => m.sender), ["ai"], "our own message is not mistaken for a teammate");
+    assert.equal(conversation.staff_lock_until, null);
+  });
+
+  await test("inbox polling problems are shown and reported once; a re-enabled account starts fresh", async () => {
+    const poll = () => pollInstagramInboxes(db, { gapMs: 0 });
+    const alerts = async () => Number((await q(`SELECT count(*) AS n FROM notifications WHERE type = 'ai_cs_poll_error'`))[0].n);
+    const channelRow = async () => (await q(`SELECT * FROM ai_cs_channels WHERE id = 1`))[0];
+    inboxFailure = { status: 503, code: 2 };
+    assert.equal((await poll()).failed, 1);
+    assert.ok((await channelRow()).poll_error);
+    assert.equal(await alerts(), 0, "a short outage does not alarm the team");
+    inboxFailure = { status: 400, code: 190 };
+    await poll();
+    await poll();
+    assert.match((await channelRow()).poll_error, /META_IG_TOKEN_DBTEST/);
+    assert.equal(await alerts(), 1);
+    inboxFailure = null;
+    assert.equal((await poll()).failed, 0);
+    assert.equal((await channelRow()).poll_error, null);
+    const form = { label: "علي جان نهاد", username: "alijan.nehad", externalAccountId: "17841400000000001", tokenEnv: "META_IG_TOKEN_DBTEST", inboxMode: "poll" };
+    const save = async (enabled: boolean) => assert.equal((await call(manager, "POST", ["channels", "1"], { ...form, enabled, version: (await channelRow()).version })).status, 200);
+    await save(true);
+    assert.ok((await channelRow()).poll_since, "an ordinary edit keeps reading from where it was");
+    await save(false);
+    assert.equal((await poll()).channels, 0, "a disabled account is not read");
+    await save(true);
+    assert.equal((await channelRow()).poll_since, null);
+    tokenOwner = { id: "999999", username: "someone.else" };
+    await poll();
+    assert.match((await channelRow()).poll_error, /حساب آخر/);
+    tokenOwner = { id: "17841400000000001", username: "alijan.nehad" };
+    await poll();
+    assert.equal((await channelRow()).poll_error, null);
+  });
+
   await test("Meta outage: send is retried by the queue with backoff", async () => {
     claudeScript.push(compose({ reply: "هلا وغلا" }));
     await ingestInstagramWebhook(db, inbound("8000006", "هلا"));
@@ -361,7 +593,7 @@ try {
     assert.ok(report.inbound >= 9);
     assert.ok(report.aiSent >= 3);
     assert.ok(report.usage.costUsd > 0);
-    assert.equal(report.bookingRequests.approved, 1);
+    assert.equal(report.bookingRequests.approved, 4);
     const audit = await q(`SELECT action FROM admin_activity_logs`);
     for (const action of ["ai_cs_settings_saved", "ai_cs_auto_reply_sent", "ai_cs_suggestion_approved", "ai_cs_staff_reply_sent", "ai_cs_booking_request_approved", "ai_cs_conversation_control"])
       assert.ok(audit.some((a) => a.action === action), `audit has ${action}`);

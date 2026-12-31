@@ -256,6 +256,9 @@ import {
 import { safeServerError } from "@/server/safe-server-log";
 import { customerFollowupRoute } from "@/server/customer-followup-route";
 import { aiCustomerServiceRoute } from "@/server/ai-cs-route";
+import type { AiCsBookingCreator } from "@/server/ai-cs-booking";
+import { AiCsError } from "@/server/ai-cs-store";
+import { pickBookingService } from "@/lib/ai-cs-booking";
 import type { AiCsActor } from "@/lib/ai-customer-service";
 import { recordOccasionFollowups, sweepOccasionFollowups } from '@/server/event-followup-operations';
 import { sweepEventCampaigns } from '@/server/event-messaging';
@@ -17108,7 +17111,7 @@ type ServiceOrderItemDraft = {
   total: number;
 };
 
-async function resolveServiceOrderItemDrafts(value: unknown, auth: AdminUser): Promise<ServiceOrderItemDraft[]> {
+async function resolveServiceOrderItemDrafts(value: unknown, auth: AdminUser | null): Promise<ServiceOrderItemDraft[]> {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > 100) throw new CheckoutError("قائمة الخدمات الإضافية غير صالحة", 400);
   if (!value.length) return [];
@@ -17127,7 +17130,7 @@ async function resolveServiceOrderItemDrafts(value: unknown, auth: AdminUser): P
     const requestedPrice = row.unitPrice === undefined ? null : Number(row.unitPrice);
     if (requestedPrice !== null && (!Number.isFinite(requestedPrice) || requestedPrice < 0 || requestedPrice > 100_000_000))
       throw new CheckoutError("سعر الخدمة غير صالح", 400);
-    const unitPrice = requestedPrice !== null && hasPermission(auth, "accounting") ? money(requestedPrice) : money(product.price);
+    const unitPrice = requestedPrice !== null && auth && hasPermission(auth, "accounting") ? money(requestedPrice) : money(product.price);
     const line = calculateServiceLine({ quantity, unitPrice, discount: Number(row.discount ?? 0) });
     if (!line) throw new CheckoutError("خصم الخدمة أو كميتها غير صالح", 400);
     return {
@@ -41631,6 +41634,165 @@ function aiCustomerServiceActor(auth: AdminUser): AiCsActor {
     canManage: manage,
     canReply: reply,
     canView: reply || hasPermission(auth, "ai_cs.view"),
+    canBook: hasPermission(auth, "orders") && hasPermission(auth, "bookings"),
+  };
+}
+
+/**
+ * Turns an approved assistant request into a normal service booking through the
+ * booking centre's own transaction, so numbering, customer linking, photography
+ * and the invoice behave exactly like a booking entered by hand. It is always
+ * created "pending" with no deposit: no payment, Cash Box or stock entry.
+ */
+export function aiCustomerServiceBookingCreator(req: NextRequest): AiCsBookingCreator {
+  return async (draft, link, actor) => {
+    try {
+      const services = await db.select().from(servicesTable).where(eq(servicesTable.isActive, true)).orderBy(asc(servicesTable.sortOrder), asc(servicesTable.id));
+      const service = pickBookingService(draft.departments, services);
+      if (!service) throw new AiCsError(422, "AI_CS_NO_SERVICE", "لا توجد خدمة فعالة في النظام؛ فعّل خدمة من إدارة الخدمات");
+      const serviceItems = await resolveServiceOrderItemDrafts(draft.serviceItems, null);
+      const total = serviceOrderTotal(draft.baseAmount, serviceItems.map((item) => item.total));
+      if (total === null || total !== draft.total) throw new AiCsError(409, "AI_CS_PRICE_CHANGED", "تغيّر السعر أثناء الحجز؛ راجع الطلب ثم أعد المحاولة");
+      const customFields = normalizeUnifiedBookingCustomFields(withDerivedServiceDetails(service.type, normalizeDetailsInput(draft.customFields)));
+      customFields.eventType = admitBookingEventType(customFields.eventType, { mode: "create", required: true });
+      const payment = paymentSummary(total, 0);
+      logServiceBookingStep({ step: "validate", serviceId: service.id, phone: draft.phone });
+      let photographySync: Awaited<ReturnType<typeof syncCentralBookingToPhotography>> | undefined;
+      await ensurePhotographyStaffTables();
+      await ensurePhotographyPostTables();
+      const order = await createServiceOrderWithHistory(
+        {
+          serviceId: service.id,
+          customerName: textFallback(draft.customerName, formatIraqiPhone(draft.phone), "زبون"),
+          phone: draft.phone,
+          eventDate: draft.eventDate,
+          eventLocation: draft.eventLocation,
+          notes: draft.notes,
+          internalNotes: `حجز من مساعد إنستغرام الذكي — طلب #${draft.requestId}، محادثة #${draft.conversationId}${actor ? ` — اعتمده ${actor.name}` : " — وافق الزبون على الملخص، بانتظار تأكيد الإدارة"}`,
+          totalAmount: String(total),
+          depositAmount: String(payment.deposit),
+          remainingAmount: String(payment.remaining),
+          paymentStatus: payment.status,
+          customFields,
+        },
+        "إضافة من مساعد إنستغرام الذكي",
+        {
+          settleByAmount: true,
+          serviceItems,
+          afterCreate: async (tx, created) => {
+            photographySync = await syncCentralBookingToPhotography(created.id, actor ? { id: actor.id, name: actor.name } : { name: "المساعد الذكي" }, tx);
+            await recordOccasionFollowups(tx, { source: "service", id: created.id, ...(actor ? { staffId: actor.id } : {}) });
+            await link(tx, { id: created.id, trackingCode: created.trackingCode, customerId: created.customerId, total: Number(created.totalAmount) });
+          },
+        },
+      );
+      // The booking is saved. Nothing below may report it as failed.
+      const afterSave = (step: string, work: Promise<unknown>) =>
+        work.catch((err) => console.error("assistant booking follow-up step failed", { orderId: order.id, step, error: safeServerError(err) }));
+      const serviceName = service.nameAr ?? service.name ?? "خدمة";
+      const orderQr = await ensureQrForEntity("service_order", order, req).catch((err) => {
+        console.error("assistant booking QR creation failed", { orderId: order.id, error: safeServerError(err) });
+        return null;
+      });
+      void afterSave("order-event", Promise.resolve(fireOrderEvent("booking_placed", {
+        name: order.customerName,
+        phone: order.phone,
+        tracking: order.trackingCode ?? "",
+        displayNumber: shortBookingNumber("service", order.id, order.trackingCode),
+        status: order.status,
+        service: serviceName,
+      })));
+      void afterSave("notification", Promise.resolve(createNotification({
+        type: "booking_new",
+        title: "حجز جديد من إنستغرام",
+        body: `${order.customerName} - ${serviceName}`,
+        entityType: "service_order",
+        entityId: order.id,
+        href: `/admin/invoice/${order.id}?type=booking`,
+      })));
+      void afterSave("tasks", createAutomaticTasksForEntity({
+        entityType: "service_order",
+        entityId: order.id,
+        serviceType: service.type,
+        customerName: order.customerName,
+        eventDate: order.eventDate,
+        ...(actor ? { createdBy: actor.id } : {}),
+      }));
+      void afterSave("timeline", addEntityTimeline({
+        entityType: "service_order",
+        entityId: order.id,
+        type: "created",
+        title: "تم إنشاء الحجز من مساعد إنستغرام",
+        body: `${order.customerName} - ${serviceName}`,
+        actor: { id: actor?.id ?? null, name: actor?.name ?? "المساعد الذكي" },
+        metadata: { trackingCode: order.trackingCode, serviceId: order.serviceId, serviceType: service.type, totalAmount: order.totalAmount, aiRequestId: draft.requestId },
+      }));
+      void afterSave("customer-notification", Promise.resolve(createCustomerNotificationByPhone(order.phone, {
+        type: "booking_created",
+        title: "تم إنشاء الحجز",
+        body: `رقم الحجز ${shortBookingNumber("service", order.id, order.trackingCode) || order.trackingCode || ""}`,
+        entityType: "service_order",
+        entityId: order.id,
+        href: `/track?code=${encodeURIComponent(order.trackingCode ?? "")}`,
+      })));
+      void afterSave("payment-followup", Promise.resolve(notifyOrderNeedsFollowup({
+        kind: "service_order",
+        id: order.id,
+        trackingCode: order.trackingCode,
+        customerName: order.customerName,
+        paymentStatus: order.paymentStatus,
+        remainingAmount: order.remainingAmount,
+        reason: "payment",
+      })));
+      void afterSave("smart-notifications", createSmartBookingNotifications({
+        entityType: "service_order",
+        entityId: order.id,
+        title: serviceName,
+        customerName: order.customerName,
+        eventDate: order.eventDate,
+        remainingAmount: order.remainingAmount,
+      }));
+      void afterSave("telegram", Promise.resolve(notifyTelegramOrder({
+        kind: "service",
+        id: order.id,
+        reference: order.trackingCode,
+        serviceName,
+        customerName: order.customerName,
+        phone: order.phone,
+        createdByName: actor?.name ?? "المساعد الذكي",
+        createdAt: order.createdAt,
+        paymentMethod: "cash",
+        total: order.totalAmount,
+        paid: order.depositAmount,
+        remaining: order.remainingAmount,
+        status: order.status,
+        address: order.eventLocation,
+        notes: order.notes,
+        qrDataUrl: orderQr?.dataUrl ?? null,
+      })));
+      if (photographySync?.linked)
+        void afterSave("photography-notification", Promise.resolve(createNotification({
+          type: "photography_booking_new",
+          title: "حجز تصوير جديد",
+          body: `${order.trackingCode ?? `#${order.id}`} — ${order.customerName}`,
+          entityType: "service_order",
+          entityId: order.id,
+          href: `/staff/photography/shoots/${photographySync.event.clientToken}`,
+        })));
+      return { id: order.id, trackingCode: order.trackingCode, customerId: order.customerId, total: Number(order.totalAmount) };
+    } catch (err) {
+      if (err instanceof AiCsError) throw err;
+      console.error("assistant booking core save failed", { requestId: draft.requestId, error: safeServerError(err) });
+      let known: unknown = err;
+      try {
+        if (!(err instanceof CheckoutError)) known = serviceBookingSaveError(err);
+      } catch (conflict) {
+        known = conflict;
+      }
+      if (known instanceof CheckoutError || known instanceof BookingResourceConflictError || known instanceof BookingResourceWindowError)
+        throw new AiCsError(known instanceof BookingResourceWindowError ? 422 : known.status, "AI_CS_BOOKING_REJECTED", known.message);
+      throw err;
+    }
   };
 }
 
@@ -41656,7 +41818,7 @@ async function handleAdmin(
 
   if (section === "ai-customer-service") {
     const auth = await getAdminUser(req);
-    return aiCustomerServiceRoute(req, parts.slice(2), auth ? aiCustomerServiceActor(auth) : null, db);
+    return aiCustomerServiceRoute(req, parts.slice(2), auth ? aiCustomerServiceActor(auth) : null, db, aiCustomerServiceBookingCreator(req));
   }
 
   if (section === "rental-orders" && parts[2] === "equipment") {

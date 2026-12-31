@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { BarChart3, Bot, CalendarCheck, CheckCircle2, CircleAlert, Plus, Save, Send, Sparkles, Trash2, XCircle } from "lucide-react";
+import { BarChart3, Bot, CalendarCheck, CheckCircle2, CircleAlert, FileText, Plus, Save, Send, Sparkles, Trash2, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -22,6 +22,8 @@ import {
   type AiCsClassification,
   type AiCsKnowledgeKind,
 } from "@/lib/ai-customer-service";
+import type { AiCsBookingItem } from "@/lib/ai-cs-booking";
+import { BOOKING_EVENT_TYPES, bookingEventTypeLabel } from "@/lib/booking-event-types";
 import { adminFetch, apiErrorMessage } from "./_lib";
 import { EmptyState } from "./_layout";
 import { Card, fmtTime, type Overview } from "./ai-customer-service-ui";
@@ -34,7 +36,15 @@ export type BookingRequest = {
   status: "pending" | "approved" | "rejected" | "cancelled";
   eventDate: string | null;
   eventLocation: string | null;
-  items: Array<{ ref: string; name: string; priceIqd: number | null }>;
+  items: AiCsBookingItem[];
+  lead: { customerName: string | null; phone: string | null; eventType: string | null; eventTime: string | null };
+  /** What a real booking still needs; empty = one click away. */
+  gaps: string[];
+  customerConfirmed: boolean;
+  autoBooked: boolean;
+  bookingError: string | null;
+  bookingNumber: string | null;
+  bookingStatus: string | null;
   estimatedTotalIqd: number | null;
   availability: Record<string, any>;
   notes: string | null;
@@ -53,7 +63,10 @@ export type BookingRequest = {
 // Booking requests
 // ---------------------------------------------------------------------------
 
-export function BookingRequestsPanel({ canManage }: { canManage: boolean }) {
+export const requestInvoiceHref = (r: Pick<BookingRequest, "bookingId" | "bookingSource">) =>
+  r.bookingId ? `/admin/invoice/${r.bookingId}?type=${r.bookingSource === "kosha" ? "kosha" : "booking"}` : null;
+
+export function BookingRequestsPanel({ canManage, canBook, autoBooking }: { canManage: boolean; canBook: boolean; autoBooking: boolean }) {
   const [status, setStatus] = useState("pending");
   const [active, setActive] = useState<BookingRequest | null>(null);
   const list = useQuery({
@@ -67,7 +80,7 @@ export function BookingRequestsPanel({ canManage }: { canManage: boolean }) {
         {[["pending", "بانتظار الإدارة"], ["approved", "معتمدة"], ["rejected", "مرفوضة"]].map(([key, label]) => (
           <button key={key} type="button" onClick={() => setStatus(key)} className={`rounded-full px-3 py-1 text-xs ${status === key ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground"}`}>{label}</button>
         ))}
-        <p className="mr-auto text-xs text-muted-foreground">المساعد ينشئ طلباً أولياً فقط؛ الحجز النهائي يُنشأ من مركز الحجوزات ثم يُربط هنا.</p>
+        <p className="mr-auto text-xs text-muted-foreground">{autoBooking ? "الطلب المكتمل الذي وافق عليه الزبون يصير حجزاً مع فاتورة تلقائياً، ويبقى بانتظار تأكيدك." : "المساعد يسجل طلباً أولياً؛ تعتمده أنت بضغطة فيُنشأ الحجز والفاتورة."}</p>
       </div>
       {list.isLoading ? (
         <Skeleton className="h-40 rounded-xl" />
@@ -80,6 +93,8 @@ export function BookingRequestsPanel({ canManage }: { canManage: boolean }) {
           {list.data.items.map((r) => (
             <Card key={r.id} title={`طلب #${r.id} — ${r.contactName || "زبون إنستغرام"}`} icon={<CalendarCheck className="h-4 w-4" />}>
               <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+                <dt className="text-muted-foreground">الموبايل</dt><dd dir="ltr" className="text-right">{r.lead.phone ?? "—"}</dd>
+                <dt className="text-muted-foreground">المناسبة</dt><dd>{bookingEventTypeLabel(r.lead.eventType)}{r.lead.eventTime ? ` · ${r.lead.eventTime}` : ""}</dd>
                 <dt className="text-muted-foreground">التاريخ</dt><dd>{r.eventDate ?? "غير محدد"}</dd>
                 <dt className="text-muted-foreground">المكان</dt><dd>{r.eventLocation ?? "غير محدد"}</dd>
                 <dt className="text-muted-foreground">التقدير</dt><dd className="font-semibold">{formatIqd(r.estimatedTotalIqd)}</dd>
@@ -88,14 +103,18 @@ export function BookingRequestsPanel({ canManage }: { canManage: boolean }) {
               </dl>
               {r.items.length > 0 && (
                 <ul className="mt-2 space-y-0.5 text-xs">
-                  {r.items.map((i) => <li key={i.ref}>• {i.name} — {formatIqd(i.priceIqd)}</li>)}
+                  {r.items.map((i) => <li key={i.ref}>• {i.name}{i.quantity > 1 ? ` × ${i.quantity}` : ""} — {formatIqd(i.priceIqd == null ? null : i.priceIqd * i.quantity)}</li>)}
                 </ul>
               )}
+              {r.status === "pending" && r.customerConfirmed && <p className="mt-2 text-xs text-emerald-700 dark:text-emerald-300">وافق الزبون على الملخص والسعر.</p>}
+              {r.status === "pending" && r.bookingError && !(r.gaps.length && r.bookingError.startsWith("ناقص")) && <p className="mt-2 text-xs text-destructive">{r.bookingError}</p>}
+              {r.gaps.length > 0 && <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">ناقص للحجز: {r.gaps.join("، ")}</p>}
               {r.notes && <p className="mt-2 text-xs text-muted-foreground">{r.notes}</p>}
               {r.status !== "pending" && (
-                <p className="mt-2 text-xs">{r.status === "approved" ? `مربوط بالحجز ${r.bookingSource === "kosha" ? "كوشة" : "خدمة"} #${r.bookingId}` : `مرفوض${r.decisionNote ? `: ${r.decisionNote}` : ""}`}{r.trackingSentAt ? " · أُرسل رابط التتبع" : ""}</p>
+                <p className="mt-2 text-xs">{r.status === "approved" ? `الحجز ${r.bookingNumber ?? `#${r.bookingId}`}${r.autoBooked ? " · سجله المساعد" : ""}${r.bookingStatus === "pending" ? " · بانتظار تأكيد الإدارة" : ""}` : `${r.status === "cancelled" ? "ملغي" : "مرفوض"}${r.decisionNote ? `: ${r.decisionNote}` : ""}`}{r.trackingSentAt ? " · أُرسل رابط التتبع" : ""}</p>
               )}
-              <div className="mt-3 flex gap-2">
+              <div className="mt-3 flex items-center gap-3">
+                {requestInvoiceHref(r) && <a className="inline-flex items-center gap-1 text-xs font-medium text-primary underline" href={requestInvoiceHref(r)!}><FileText className="h-3.5 w-3.5" />الفاتورة</a>}
                 <a className="text-xs text-primary underline" href={`/admin/ai-customer-service?conversation=${r.conversationId}`}>فتح المحادثة</a>
                 {canManage && r.status === "pending" && <Button size="sm" className="mr-auto h-7" onClick={() => setActive(r)}>اعتماد / رفض</Button>}
               </div>
@@ -103,14 +122,22 @@ export function BookingRequestsPanel({ canManage }: { canManage: boolean }) {
           ))}
         </div>
       )}
-      {active && <DecisionDialog request={active} onClose={() => setActive(null)} />}
+      {active && <DecisionDialog request={active} canBook={canBook} onClose={() => setActive(null)} />}
     </div>
   );
 }
 
-function DecisionDialog({ request, onClose }: { request: BookingRequest; onClose: () => void }) {
+function DecisionDialog({ request, canBook, onClose }: { request: BookingRequest; canBook: boolean; onClose: () => void }) {
   const qc = useQueryClient();
   const { toast } = useToast();
+  const [linking, setLinking] = useState(!canBook);
+  const [details, setDetails] = useState({
+    customerName: request.lead.customerName ?? "",
+    phone: request.lead.phone ?? "",
+    eventType: request.lead.eventType ?? "",
+    eventDate: request.eventDate ?? "",
+    eventLocation: request.eventLocation ?? "",
+  });
   const [source, setSource] = useState<"service" | "kosha">("service");
   const [code, setCode] = useState("");
   const [note, setNote] = useState("");
@@ -127,10 +154,30 @@ function DecisionDialog({ request, onClose }: { request: BookingRequest; onClose
         body: JSON.stringify({ bookingSource: source, trackingCode: code, note, trackingUrl: trackingUrl || undefined, sendTracking, version: request.version }),
       }),
     onSuccess: (r) => {
-      toast({ title: "تم اعتماد الطلب", description: r.sent?.status === "sent" ? "أُرسل رابط التتبع للزبون" : r.trackingUrl ? "لم يُرسل الرابط تلقائياً" : "لا يوجد رابط تتبع؛ أرسله يدوياً" });
+      toast({ title: "تم اعتماد الطلب", description: r.sent?.status === "sent" ? "أُرسلت رسالة الاعتماد للزبون" : "لم تُرسل رسالة للزبون" });
       done();
     },
     onError: (err) => toast({ title: "تعذر الاعتماد", description: apiErrorMessage(err), variant: "destructive" }),
+  });
+  const book = useMutation({
+    mutationFn: () =>
+      adminFetch<{ bookingNumber: string; invoicePath: string; sent: any }>(`${BASE}/booking-requests/${request.id}/book`, {
+        method: "POST",
+        body: JSON.stringify({ details, sendReceipt: sendTracking, version: request.version }),
+      }),
+    onSuccess: (r) => {
+      toast({
+        title: `أُنشئ الحجز ${r.bookingNumber} مع فاتورته`,
+        description: !sendTracking ? "لم يُطلب إرسال وصل للزبون" : r.sent?.status === "sent" ? "أُرسل رقم الحجز والمجموع للزبون" : `لم يُرسل الوصل للزبون${r.sent?.reason ? `: ${r.sent.reason}` : ""}`,
+      });
+      done();
+    },
+    onError: (err) => {
+      toast({ title: "تعذر إنشاء الحجز", description: apiErrorMessage(err), variant: "destructive" });
+      // The entered details may already be saved on the request; reload its current version.
+      qc.invalidateQueries({ queryKey: ["ai-cs", "requests"] });
+      onClose();
+    },
   });
   const reject = useMutation({
     mutationFn: () => adminFetch(`${BASE}/booking-requests/${request.id}/reject`, { method: "POST", body: JSON.stringify({ note, version: request.version }) }),
@@ -142,10 +189,33 @@ function DecisionDialog({ request, onClose }: { request: BookingRequest; onClose
       <DialogContent dir="rtl" className="max-w-lg">
         <DialogHeader>
           <DialogTitle>قرار طلب الحجز #{request.id}</DialogTitle>
-          <DialogDescription>أنشئ الحجز أولاً من مركز الحجوزات (يتحقق من تعارض المصورين والكوشات والمعدات والمالية)، ثم اكتب رقم التتبع هنا لربطه.</DialogDescription>
+          <DialogDescription>
+            {linking ? "حجز موجود مسبقاً بمركز الحجوزات؟ اكتب رقم التتبع هنا لربطه بالطلب." : `يُنشأ حجز بحالة «بانتظار التأكيد» مع فاتورة بمبلغ ${formatIqd(request.estimatedTotalIqd)} بدون عربون. راجع البيانات أولاً.`}
+          </DialogDescription>
         </DialogHeader>
+        {canBook && (
+          <button type="button" className="w-fit text-xs text-primary underline" onClick={() => setLinking(!linking)}>{linking ? "إنشاء حجز جديد بدلاً من الربط" : "أو ربط الطلب بحجز موجود"}</button>
+        )}
+        {!linking && (
+          <div className="grid gap-2 sm:grid-cols-2">
+            <div><Label className="text-xs">اسم الزبون</Label><Input value={details.customerName} onChange={(e) => setDetails({ ...details, customerName: e.target.value })} /></div>
+            <div><Label className="text-xs">رقم الموبايل</Label><Input value={details.phone} onChange={(e) => setDetails({ ...details, phone: e.target.value })} dir="ltr" inputMode="tel" placeholder="07…" /></div>
+            <div>
+              <Label className="text-xs">نوع المناسبة</Label>
+              <Select value={details.eventType} onValueChange={(v) => setDetails({ ...details, eventType: v })}>
+                <SelectTrigger><SelectValue placeholder="اختر" /></SelectTrigger>
+                <SelectContent>{BOOKING_EVENT_TYPES.map((t) => <SelectItem key={t.key} value={t.key}>{t.label}</SelectItem>)}</SelectContent>
+              </Select>
+            </div>
+            <div><Label className="text-xs">التاريخ</Label><Input type="date" value={details.eventDate} onChange={(e) => setDetails({ ...details, eventDate: e.target.value })} dir="ltr" /></div>
+            <div className="sm:col-span-2"><Label className="text-xs">المكان</Label><Input value={details.eventLocation} onChange={(e) => setDetails({ ...details, eventLocation: e.target.value })} /></div>
+            <ul className="space-y-0.5 text-xs sm:col-span-2">
+              {request.items.map((i) => <li key={i.ref}>• {i.name}{i.quantity > 1 ? ` × ${i.quantity}` : ""} — {formatIqd(i.priceIqd == null ? null : i.priceIqd * i.quantity)}</li>)}
+            </ul>
+          </div>
+        )}
         <div className="space-y-3">
-          <div className="grid grid-cols-2 gap-2">
+          {linking && <><div className="grid grid-cols-2 gap-2">
             <div>
               <Label className="text-xs">نوع الحجز</Label>
               <Select value={source} onValueChange={(v) => setSource(v as any)}>
@@ -164,16 +234,20 @@ function DecisionDialog({ request, onClose }: { request: BookingRequest; onClose
           <div>
             <Label className="text-xs">رابط تتبع يدوي (اختياري)</Label>
             <Input value={trackingUrl} onChange={(e) => setTrackingUrl(e.target.value)} placeholder="https://..." dir="ltr" />
-          </div>
+          </div></>}
           <div>
-            <Label className="text-xs">ملاحظة</Label>
+            <Label className="text-xs">{linking ? "ملاحظة" : "سبب الرفض (إذا رفضت)"}</Label>
             <Textarea value={note} onChange={(e) => setNote(e.target.value)} rows={2} />
           </div>
-          <label className="flex items-center gap-2 text-sm"><Switch checked={sendTracking} onCheckedChange={setSendTracking} /> إرسال رابط التتبع للزبون بعد الاعتماد</label>
+          <label className="flex items-center gap-2 text-sm"><Switch checked={sendTracking} onCheckedChange={setSendTracking} /> {linking ? "إرسال رابط التتبع أو رقم الحجز للزبون" : "إرسال رقم الحجز والمجموع للزبون"}</label>
         </div>
         <DialogFooter className="gap-2">
           <Button variant="outline" className="text-destructive" disabled={reject.isPending} onClick={() => reject.mutate()}><XCircle className="ml-1 h-4 w-4" />رفض</Button>
-          <Button disabled={!code.trim() || approve.isPending} onClick={() => approve.mutate()}><CheckCircle2 className="ml-1 h-4 w-4" />اعتماد وربط</Button>
+          {linking ? (
+            <Button disabled={!code.trim() || approve.isPending} onClick={() => approve.mutate()}><CheckCircle2 className="ml-1 h-4 w-4" />اعتماد وربط</Button>
+          ) : (
+            <Button disabled={book.isPending} onClick={() => book.mutate()}><FileText className="ml-1 h-4 w-4" />إنشاء الحجز والفاتورة</Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -461,6 +535,13 @@ export function SimulatorPanel({ channels }: { channels: AiCsChannel[] }) {
             {last.catalogItems?.length > 0 && (
               <div><p className="font-medium">من الكتالوج:</p><ul>{last.catalogItems.map((i: AiCsCatalogItem) => <li key={i.ref}>• {i.name} — {formatIqd(i.priceIqd)}</li>)}</ul></div>
             )}
+            {last.booking?.items?.length > 0 && (
+              <div>
+                <p className="font-medium">الحجز المطلوب: {formatIqd(last.booking.total)}{last.booking.confirmed ? " · وافق الزبون" : ""}</p>
+                <ul>{last.booking.items.map((i: AiCsBookingItem) => <li key={i.ref}>• {i.name} × {i.quantity}</li>)}</ul>
+                {last.booking.gaps.length > 0 && <p className="text-amber-700 dark:text-amber-300">ناقص للحجز: {last.booking.gaps.join("، ")}</p>}
+              </div>
+            )}
             {last.availabilityChecks?.length > 0 && <p>فحص التوفر: {last.availabilityChecks.map((c: any) => `${c.date}: ${c.status}`).join("، ")}</p>}
             {last.galleryUrls?.length > 0 && <div className="flex gap-1">{last.galleryUrls.map((u: string) => <img key={u} src={u} alt="" className="h-14 w-14 rounded object-cover" />)}</div>}
             <p className="text-muted-foreground">التكلفة: ${last.usage?.costUsd?.toFixed(4)} · {last.usage?.inputTokens} / {last.usage?.outputTokens} توكن</p>
@@ -512,13 +593,18 @@ export function SettingsPanel({ overview }: { overview: Overview }) {
   });
   const goingLive = form.aiEnabled && !form.testMode && form.defaultMode === "auto";
   const cfg = overview.config;
+  const live = overview.channels.filter((c) => c.enabled);
   const checks: Array<[string, boolean]> = [
     ["ANTHROPIC_API_KEY (Claude API)", cfg.claude],
     ["META_IG_GRAPH_VERSION", cfg.graphVersion],
-    ["META_IG_APP_SECRET (توقيع Webhook)", cfg.webhookSecret],
-    ["META_IG_WEBHOOK_VERIFY_TOKEN", cfg.webhookVerifyToken],
-    ["APP_BASE_URL (روابط الصور والتتبع)", cfg.appBaseUrl],
-    ["CRON_SECRET (إعادة المحاولة)", cfg.cronSecret],
+    // Only accounts Meta calls directly need the webhook secrets; the shop server asks Meta instead.
+    ...(live.some((c) => c.inboxMode === "webhook")
+      ? ([["META_IG_APP_SECRET (توقيع Webhook)", cfg.webhookSecret], ["META_IG_WEBHOOK_VERIFY_TOKEN", cfg.webhookVerifyToken]] as Array<[string, boolean]>)
+      : []),
+    ...(live.some((c) => c.inboxMode === "poll")
+      ? ([["AJN_AI_CS_TICK=on (قراءة الرسائل والرد كل 20 ثانية)", cfg.scheduler], ["استلام الرسائل يعمل بلا خطأ", live.filter((c) => c.inboxMode === "poll").every((c) => c.lastPollAt && !c.pollError)]] as Array<[string, boolean]>)
+      : []),
+    ["CRON_SECRET", cfg.cronSecret],
     ["رمز وصول لكل حساب مفعّل", overview.channels.filter((c) => c.enabled).every((c) => c.tokenConfigured) && overview.channels.some((c) => c.enabled)],
   ];
   return (
@@ -534,6 +620,10 @@ export function SettingsPanel({ overview }: { overview: Overview }) {
               <span><b>الوضع التجريبي</b><br /><span className="text-xs text-muted-foreground">الرد التلقائي لحسابات الاختبار فقط؛ البقية ردود مقترحة</span></span>
               <Switch checked={form.testMode} onCheckedChange={(v) => setForm({ ...form, testMode: v })} />
             </label>
+            <label className="flex items-center justify-between gap-3 rounded-lg border border-border/40 p-3 text-sm md:col-span-2">
+              <span><b>تسجيل الحجز والفاتورة تلقائياً</b><br /><span className="text-xs text-muted-foreground">لما يوافق الزبون على ملخص كامل بأسعار النظام، يُنشأ حجز بلا عربون «بانتظار التأكيد» مع فاتورته. إذا نقص شي أو صار تعارض يبقى طلباً لك.</span></span>
+              <Switch checked={form.autoBooking} onCheckedChange={(v) => setForm({ ...form, autoBooking: v })} />
+            </label>
             <div className="space-y-1">
               <Label className="text-xs">وضع التشغيل الافتراضي</Label>
               <Select value={form.defaultMode} onValueChange={(v) => setForm({ ...form, defaultMode: v as any })}>
@@ -544,7 +634,7 @@ export function SettingsPanel({ overview }: { overview: Overview }) {
             <div className="space-y-1">
               <Label className="text-xs">معرّفات حسابات الاختبار (IGSID، سطر لكل حساب)</Label>
               <Textarea value={form.testContactIdsText} onChange={(e) => setForm({ ...form, testContactIdsText: e.target.value })} rows={3} dir="ltr" placeholder="1234567890123456" />
-              <p className="text-[11px] text-muted-foreground">تجده في عنوان المحادثة بعد أن يراسلك حساب الاختبار.</p>
+              <p className="text-[11px] text-muted-foreground">تجده في بيانات الزبون داخل المحادثة بعد أن يراسلك حساب الاختبار.</p>
             </div>
           </div>
           {goingLive && (
@@ -589,6 +679,8 @@ export function SettingsPanel({ overview }: { overview: Overview }) {
                   {c.username && <span className="text-xs text-muted-foreground" dir="ltr">@{c.username}</span>}
                   <span className={`rounded-full px-2 py-0.5 text-[10px] ${c.enabled ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200" : "bg-muted text-muted-foreground"}`}>{c.enabled ? "مفعّل" : "متوقف"}</span>
                   <span className={`rounded-full px-2 py-0.5 text-[10px] ${c.tokenConfigured ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200" : "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-200"}`}>{c.tokenConfigured ? `الرمز ${c.tokenEnv} جاهز` : `أضف ${c.tokenEnv}`}</span>
+                  {c.enabled && c.inboxMode === "poll" && <span className="text-[11px] text-muted-foreground">{c.lastPollAt ? `آخر قراءة ${fmtTime(c.lastPollAt)}` : "لم تُقرأ الرسائل بعد"}</span>}
+                  {c.pollError && <span className="w-full text-[11px] text-destructive">{c.pollError}</span>}
                   {c.modeOverride && <span className="text-[11px] text-muted-foreground">{AI_CS_MODE_LABELS[c.modeOverride].split(" — ")[0]}</span>}
                   <Button size="sm" variant="outline" className="mr-auto h-7" onClick={() => setChannel(c)}>تعديل</Button>
                 </li>
@@ -606,7 +698,9 @@ export function SettingsPanel({ overview }: { overview: Overview }) {
               <li key={label} className="flex items-center gap-2">{ready ? <CheckCircle2 className="h-4 w-4 text-emerald-600" /> : <CircleAlert className="h-4 w-4 text-amber-600" />}<span dir="auto">{label}</span></li>
             ))}
           </ul>
-          <p className="mt-2 text-[11px] text-muted-foreground">رابط Webhook: <span dir="ltr">/api/webhooks/instagram</span> — راجع ملف docs/ai-customer-service-setup.md لخطوات Meta.</p>
+          <p className="mt-2 text-[11px] text-muted-foreground">
+            {cfg.publicUrl ? "روابط الصور والتتبع تُرسل للزبائن." : "السيرفر محلي بلا رابط عام: الزبون يستلم رقم الحجز والمجموع، وتُرسل فقط صور المعرض التي لها رابط إنترنت."} خطوات Meta في docs/ai-customer-service-setup.md.
+          </p>
           {overview.queue.length > 0 && <p className="mt-2 text-[11px]">الطابور: {overview.queue.map((q) => `${q.status}: ${q.n}`).join(" · ")}</p>}
         </Card>
         <Card title="ما يراه المساعد من أسعار" icon={<Sparkles className="h-4 w-4" />}>
@@ -644,6 +738,7 @@ function ChannelDialog({ initial, onClose }: { initial: Partial<AiCsChannel>; on
     tokenEnv: initial.tokenEnv ?? "META_IG_TOKEN_",
     modeOverride: initial.modeOverride ?? "",
     enabled: initial.enabled ?? false,
+    inboxMode: initial.inboxMode ?? "poll",
     brandNote: initial.brandNote ?? "",
   });
   const save = useMutation({
@@ -663,7 +758,7 @@ function ChannelDialog({ initial, onClose }: { initial: Partial<AiCsChannel>; on
       <DialogContent dir="rtl" className="max-w-lg">
         <DialogHeader>
           <DialogTitle>{initial.id ? "تعديل حساب إنستغرام" : "ربط حساب إنستغرام"}</DialogTitle>
-          <DialogDescription>رمز الوصول لا يُحفظ في قاعدة البيانات: ضعه في متغير بيئة على Vercel واكتب اسم المتغير هنا.</DialogDescription>
+          <DialogDescription>رمز الوصول لا يُحفظ في قاعدة البيانات: ضعه في ملف إعدادات السيرفر واكتب اسم المتغير هنا.</DialogDescription>
         </DialogHeader>
         <div className="grid gap-3 sm:grid-cols-2">
           <div className="space-y-1"><Label className="text-xs">الاسم الظاهر</Label><Input value={form.label} onChange={(e) => setForm({ ...form, label: e.target.value })} placeholder="علي جان نهاد" /></div>
@@ -677,6 +772,16 @@ function ChannelDialog({ initial, onClose }: { initial: Partial<AiCsChannel>; on
               <SelectContent>
                 <SelectItem value="instagram">Instagram Login (graph.instagram.com)</SelectItem>
                 <SelectItem value="facebook">عبر صفحة فيسبوك (graph.facebook.com)</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">استلام الرسائل</Label>
+            <Select value={form.inboxMode} onValueChange={(v) => setForm({ ...form, inboxMode: v as any })}>
+              <SelectTrigger><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="poll">السيرفر المحلي يقرأها كل 20 ثانية</SelectItem>
+                <SelectItem value="webhook">Webhook (يحتاج موقعاً عاماً)</SelectItem>
               </SelectContent>
             </Select>
           </div>

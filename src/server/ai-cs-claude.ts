@@ -1,8 +1,10 @@
 /**
  * Claude API boundary for AJN AI customer service. Uses the official Messages
- * API with forced tool use, so every answer arrives as validated structured
- * data (reply + classification + lead fields) instead of free text.
+ * API with a JSON output schema, so every answer arrives as structured data
+ * (reply + classification + lead + booking fields) instead of free text. The
+ * model may look up a date first; the schema applies to its final answer.
  */
+import { BOOKING_EVENT_TYPES, normalizeBookingEventType } from "../lib/booking-event-types";
 import {
   AI_CS_CLASSIFICATIONS,
   AI_CS_LANGUAGES,
@@ -22,6 +24,8 @@ export class ClaudeApiError extends Error {
     super(message);
     this.name = "ClaudeApiError";
   }
+  /** Tokens already billed before the failure, so cost caps stay honest. */
+  usage?: ClaudeUsage;
 }
 
 export type ChatTurn = { role: "customer" | "business"; text: string };
@@ -36,6 +40,9 @@ export type ComposedReply = {
   catalogRefs: string[];
   galleryRefs: string[];
   wantsBookingRequest: boolean;
+  /** The customer explicitly accepted a summary of item, price and date. */
+  bookingConfirmed: boolean;
+  bookingItems: Array<{ ref: string; quantity: number }>;
   requestedDate: string | null;
   summary: string;
 };
@@ -44,43 +51,60 @@ export type ClaudeUsage = { inputTokens: number; outputTokens: number };
 
 export type AvailabilityLookup = (date: string) => Promise<Record<string, unknown>>;
 
-export const COMPOSE_TOOL = {
-  name: "compose_reply",
-  description:
-    "Return the single reply to send to the customer plus your structured reading of the conversation. Always call this exactly once as your final action.",
-  input_schema: {
+const optional = (type: "string" | "number", description?: string) => ({ type: [type, "null"], ...(description ? { description } : {}) });
+const LEAD_PROPERTIES = {
+  customer_name: optional("string"),
+  event_type: {
+    anyOf: [{ type: "string", enum: BOOKING_EVENT_TYPES.map((t) => t.key) }, { type: "null" }],
+    description: "The occasion the customer stated: engagement = خطوبة, henna = حنة, wedding = زفاف/عرس, birthday = عيد ميلاد, graduation = تخرج, other = any other stated occasion.",
+  },
+  event_date: optional("string", "YYYY-MM-DD only when the customer gave an exact date."),
+  event_date_text: optional("string", "The date exactly as the customer wrote it."),
+  event_time: optional("string", "24-hour HH:MM only when the customer stated the time."),
+  event_location: optional("string"),
+  services: { type: "array", items: { type: "string" } },
+  budget_iqd: optional("number"),
+  guests: optional("number"),
+  phone: optional("string", "The mobile number exactly as the customer wrote it."),
+  notes: optional("string"),
+} as const;
+const REPLY_PROPERTIES = {
+  reply: { type: "string", description: "The message to the customer, max ~700 characters, in the customer's language." },
+  language: { type: "string", enum: [...AI_CS_LANGUAGES] },
+  classification: { type: "string", enum: [...AI_CS_CLASSIFICATIONS] },
+  needs_human: { type: "boolean", description: "True for complaints, refunds, discounts, unclear prices, angry customers, changes to an existing booking, or anything outside your permissions." },
+  needs_human_reason: optional("string"),
+  lead: {
     type: "object",
     additionalProperties: false,
-    required: ["reply", "language", "classification", "needs_human", "lead", "catalog_refs", "gallery_refs", "wants_booking_request", "summary"],
-    properties: {
-      reply: { type: "string", description: "The message to the customer, max ~700 characters, in the customer's language." },
-      language: { type: "string", enum: [...AI_CS_LANGUAGES] },
-      classification: { type: "string", enum: [...AI_CS_CLASSIFICATIONS] },
-      needs_human: { type: "boolean", description: "True for complaints, refunds, discounts, unclear prices, angry customers, or anything outside your permissions." },
-      needs_human_reason: { type: ["string", "null"] },
-      lead: {
-        type: "object",
-        additionalProperties: false,
-        description: "Only facts the customer actually stated. Use null when not stated. Never guess gender, age or location from a name or photo.",
-        properties: {
-          customer_name: { type: ["string", "null"] },
-          event_date: { type: ["string", "null"], description: "YYYY-MM-DD only when the customer gave an exact date." },
-          event_date_text: { type: ["string", "null"], description: "The date exactly as the customer wrote it." },
-          event_location: { type: ["string", "null"] },
-          services: { type: "array", items: { type: "string" } },
-          budget_iqd: { type: ["number", "null"] },
-          guests: { type: ["number", "null"] },
-          phone: { type: ["string", "null"] },
-          notes: { type: ["string", "null"] },
-        },
-      },
-      catalog_refs: { type: "array", items: { type: "string" }, description: "Catalog refs (e.g. kp:3) of every package or price you mention." },
-      gallery_refs: { type: "array", items: { type: "string" }, description: "Up to 3 gallery refs (e.g. g:15) worth sending as samples." },
-      wants_booking_request: { type: "boolean", description: "True only when the customer clearly wants to book and gave at least the date and service." },
-      requested_date: { type: ["string", "null"], description: "YYYY-MM-DD of the requested event date if known." },
-      summary: { type: "string", description: "One short Arabic line for staff describing what the customer wants." },
+    description: "Only facts the customer actually stated. Use null when not stated. Never guess gender, age or location from a name or photo.",
+    required: Object.keys(LEAD_PROPERTIES),
+    properties: LEAD_PROPERTIES,
+  },
+  catalog_refs: { type: "array", items: { type: "string" }, description: "Catalog refs (e.g. kp:3) of every package or price you mention." },
+  gallery_refs: { type: "array", items: { type: "string" }, description: "Gallery refs (e.g. g:15) worth sending as samples." },
+  wants_booking_request: { type: "boolean", description: "True only when the customer clearly wants to book and gave at least the date and service." },
+  booking_items: {
+    type: "array",
+    description: "Exactly what the customer asked to book (not everything you mentioned), by catalog ref. Empty when they are only asking.",
+    items: {
+      type: "object",
+      additionalProperties: false,
+      required: ["ref", "quantity"],
+      properties: { ref: { type: "string" }, quantity: { type: "integer", description: "1 unless the customer asked for more." } },
     },
   },
+  booking_confirmed: { type: "boolean", description: "True only when your previous message summarised the item, price and date and the customer's latest message explicitly agreed to register it." },
+  requested_date: optional("string", "YYYY-MM-DD of the requested event date if known."),
+  summary: { type: "string", description: "One short Arabic line for staff describing what the customer wants." },
+} as const;
+
+/** The structured answer Claude must return (`output_config.format`). */
+export const REPLY_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: Object.keys(REPLY_PROPERTIES),
+  properties: REPLY_PROPERTIES,
 } as const;
 
 export const AVAILABILITY_TOOL = {
@@ -113,6 +137,18 @@ const text = (value: unknown) => (typeof value === "string" && value.trim() ? va
 const strings = (value: unknown, limit: number) =>
   Array.isArray(value) ? value.filter((v): v is string => typeof v === "string" && !!v.trim()).map((v) => v.trim()).slice(0, limit) : [];
 
+/** One line per ref; a repeated ref keeps the larger quantity instead of adding up. */
+function bookingItems(value: unknown) {
+  const items = new Map<string, number>();
+  for (const item of Array.isArray(value) ? value.slice(0, 20) : []) {
+    const ref = text(item?.ref);
+    const quantity = Number(item?.quantity);
+    if (!ref || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 1000) continue;
+    items.set(ref, Math.max(items.get(ref) ?? 0, quantity));
+  }
+  return [...items].map(([ref, quantity]) => ({ ref, quantity }));
+}
+
 export function parseComposedReply(input: any): ComposedReply {
   if (!input || typeof input !== "object") throw new ClaudeApiError(502, "CLAUDE_INVALID_OUTPUT", "مخرجات Claude غير صالحة", true);
   const reply = typeof input.reply === "string" ? input.reply.trim() : "";
@@ -126,8 +162,10 @@ export function parseComposedReply(input: any): ComposedReply {
     needsHumanReason: text(input.needs_human_reason),
     lead: {
       customerName: text(lead.customer_name),
+      eventType: normalizeBookingEventType(lead.event_type),
       eventDate: date(lead.event_date),
       eventDateText: text(lead.event_date_text),
+      eventTime: typeof lead.event_time === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(lead.event_time) ? lead.event_time : null,
       eventLocation: text(lead.event_location),
       services: strings(lead.services, 12),
       budgetIqd: typeof lead.budget_iqd === "number" ? lead.budget_iqd : null,
@@ -138,6 +176,8 @@ export function parseComposedReply(input: any): ComposedReply {
     catalogRefs: strings(input.catalog_refs, 20),
     galleryRefs: strings(input.gallery_refs, 5),
     wantsBookingRequest: input.wants_booking_request === true,
+    bookingConfirmed: input.booking_confirmed === true,
+    bookingItems: bookingItems(input.booking_items),
     requestedDate: date(input.requested_date),
     summary: text(input.summary) ?? "",
   };
@@ -147,9 +187,9 @@ export function claudeConfigured() {
   return !!process.env.ANTHROPIC_API_KEY?.trim();
 }
 
-async function callMessages(body: Record<string, unknown>, fetcher: typeof fetch) {
+async function callMessages(body: Record<string, unknown>, fetcher: typeof fetch, timeoutMs: number) {
   const key = process.env.ANTHROPIC_API_KEY?.trim();
-  if (!key) throw new ClaudeApiError(503, "CLAUDE_NOT_CONFIGURED", "أضف ANTHROPIC_API_KEY في متغيرات البيئة الآمنة");
+  if (!key) throw new ClaudeApiError(503, "CLAUDE_NOT_CONFIGURED", "أضف ANTHROPIC_API_KEY في ملف إعدادات السيرفر");
   let response: Response;
   try {
     response = await fetcher("https://api.anthropic.com/v1/messages", {
@@ -160,7 +200,7 @@ async function callMessages(body: Record<string, unknown>, fetcher: typeof fetch
         "content-type": "application/json",
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(45_000),
+      signal: AbortSignal.timeout(timeoutMs),
       cache: "no-store",
     });
   } catch {
@@ -184,9 +224,15 @@ async function callMessages(body: Record<string, unknown>, fetcher: typeof fetch
   return data;
 }
 
+const MAX_ROUNDS = 4;
+/** Total time for one reply, kept below the queue's job lease. */
+const COMPOSE_BUDGET_MS = 110_000;
+
 /**
- * Run the bounded tool loop: the model may check availability (at most twice)
- * and must finish with compose_reply.
+ * Run the bounded loop: the model may check availability a few times, then
+ * answers with the JSON schema. Newer models reject a forced tool choice, so
+ * the final round only switches tools off. System prompt, tools and earlier
+ * turns stay byte-identical between rounds, as thinking blocks require.
  */
 export async function composeWithClaude(options: {
   model: string;
@@ -199,39 +245,64 @@ export async function composeWithClaude(options: {
   const fetcher = options.fetcher ?? fetch;
   const messages: any[] = toClaudeMessages(options.history);
   if (!messages.length) throw new ClaudeApiError(422, "CLAUDE_EMPTY_HISTORY", "لا توجد رسالة من الزبون للرد عليها");
+  // The conversation may end with our own message (a staff note after the customer's); Claude needs a user turn last.
+  while (messages[messages.length - 1]?.role === "assistant") messages.pop();
   const usage: ClaudeUsage = { inputTokens: 0, outputTokens: 0 };
   const checks: Array<Record<string, unknown>> = [];
-  for (let round = 0; round < 3; round++) {
-    const finalRound = round === 2;
-    const data = await callMessages(
-      {
-        model: options.model,
-        max_tokens: options.maxTokens ?? 1200,
-        system: options.system,
-        tools: finalRound ? [COMPOSE_TOOL] : [AVAILABILITY_TOOL, COMPOSE_TOOL],
-        tool_choice: finalRound ? { type: "tool", name: COMPOSE_TOOL.name } : { type: "any" },
-        messages,
-      },
-      fetcher,
-    );
-    usage.inputTokens += Number(data?.usage?.input_tokens) || 0;
-    usage.outputTokens += Number(data?.usage?.output_tokens) || 0;
-    const blocks: any[] = Array.isArray(data?.content) ? data.content : [];
-    const compose = blocks.find((b) => b?.type === "tool_use" && b.name === COMPOSE_TOOL.name);
-    if (compose) return { reply: parseComposedReply(compose.input), usage, availabilityChecks: checks };
-    const lookups = blocks.filter((b) => b?.type === "tool_use" && b.name === AVAILABILITY_TOOL.name);
-    if (!lookups.length) throw new ClaudeApiError(502, "CLAUDE_INVALID_OUTPUT", "لم يرجع Claude رداً منظماً", true);
-    messages.push({ role: "assistant", content: blocks });
-    const results = [];
-    for (const lookup of lookups) {
-      const date = typeof lookup.input?.date === "string" ? lookup.input.date : "";
-      const result = /^\d{4}-\d{2}-\d{2}$/.test(date)
-        ? await options.availability(date)
-        : { error: "صيغة التاريخ يجب أن تكون YYYY-MM-DD" };
-      checks.push({ date, ...result });
-      results.push({ type: "tool_result", tool_use_id: lookup.id, content: JSON.stringify(result) });
+  const deadline = Date.now() + COMPOSE_BUDGET_MS;
+  try {
+    for (let round = 0; round < MAX_ROUNDS; round++) {
+      const data = await callMessages(
+        {
+          model: options.model,
+          // Thinking counts towards this limit; the reply itself is a few hundred tokens.
+          max_tokens: options.maxTokens ?? 6000,
+          system: options.system,
+          tools: [AVAILABILITY_TOOL],
+          tool_choice: { type: round < MAX_ROUNDS - 1 ? "auto" : "none" },
+          // The 4.5 models reject an effort setting; every newer one accepts it.
+          output_config: { ...(/-4-5(?:-|$)/.test(options.model) ? {} : { effort: "medium" }), format: { type: "json_schema", schema: REPLY_SCHEMA } },
+          messages,
+        },
+        fetcher,
+        Math.max(5_000, Math.min(60_000, deadline - Date.now())),
+      );
+      usage.inputTokens += Number(data?.usage?.input_tokens) || 0;
+      usage.outputTokens += Number(data?.usage?.output_tokens) || 0;
+      const blocks: any[] = Array.isArray(data?.content) ? data.content : [];
+      if (data?.stop_reason === "refusal") throw new ClaudeApiError(422, "CLAUDE_REFUSED", "اعتذر Claude عن الرد على هذه الرسالة؛ يرد عليها موظف");
+      // A cut-off or schema-breaking answer is discarded whole, tool calls included.
+      if (data?.stop_reason === "max_tokens" || data?.stop_reason === "schema_enforcement_failed")
+        throw new ClaudeApiError(502, "CLAUDE_INVALID_OUTPUT", "لم يكتمل رد Claude", true);
+      const lookups = blocks.filter((b) => b?.type === "tool_use");
+      if (!lookups.length) {
+        const answer = blocks.filter((b) => b?.type === "text" && typeof b.text === "string").at(-1)?.text;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(answer);
+        } catch {
+          throw new ClaudeApiError(502, "CLAUDE_INVALID_OUTPUT", "لم يرجع Claude رداً منظماً", true);
+        }
+        return { reply: parseComposedReply(parsed), usage, availabilityChecks: checks };
+      }
+      messages.push({ role: "assistant", content: blocks });
+      const results = [];
+      for (const lookup of lookups) {
+        const date = typeof lookup.input?.date === "string" ? lookup.input.date : "";
+        const result: Record<string, unknown> =
+          lookup.name !== AVAILABILITY_TOOL.name
+            ? { error: "أداة غير معروفة" }
+            : /^\d{4}-\d{2}-\d{2}$/.test(date)
+              ? await options.availability(date)
+              : { error: "صيغة التاريخ يجب أن تكون YYYY-MM-DD" };
+        checks.push({ date, ...result });
+        results.push({ type: "tool_result", tool_use_id: lookup.id, content: JSON.stringify(result) });
+      }
+      messages.push({ role: "user", content: results });
     }
-    messages.push({ role: "user", content: results });
+    throw new ClaudeApiError(502, "CLAUDE_INVALID_OUTPUT", "لم يكمل Claude الرد", true);
+  } catch (cause) {
+    if (cause instanceof ClaudeApiError) cause.usage = usage;
+    throw cause;
   }
-  throw new ClaudeApiError(502, "CLAUDE_INVALID_OUTPUT", "لم يكمل Claude الرد", true);
 }

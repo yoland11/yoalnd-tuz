@@ -7,6 +7,7 @@ import {
   createRunnerConfig,
   dailySweepDue,
   restartDelayMs,
+  runAssistantRound,
   runDailySweep,
   runnerStatus,
 } from "../local-server/runner/ajn-service-runner.mjs";
@@ -106,5 +107,18 @@ try {
 } finally {
   await rm(logRoot, { recursive: true, force: true });
 }
+
+// Instagram assistant round: authenticated, and every outcome is a short text without the secret.
+const rounds = [];
+const round = (reply) => runAssistantRound({
+  config: { host: "127.0.0.1", port: 3000 },
+  secret: "s3cret",
+  fetchImpl: async (url, init) => { rounds.push({ url, auth: init.headers.authorization }); return reply(); },
+});
+assert.equal(await round(() => Response.json({ ok: true, inbox: { failed: 0 } })), "running");
+assert.deepEqual(rounds[0], { url: "http://127.0.0.1:3000/api/cron/ai-customer-service", auth: "Bearer s3cret" });
+assert.equal(await round(() => Response.json({ ok: true, inbox: { failed: 1 } })), "running, 1 Instagram account(s) unreadable");
+assert.equal(await round(() => Response.json({ error: "x" }, { status: 500 })), "failed (HTTP 500)");
+assert.equal(await round(() => { throw new TypeError("ECONNREFUSED s3cret"); }), "failed (TypeError)");
 
 console.log("PASS standalone local server runner is loopback-only, restart-safe and runs the daily sweep");

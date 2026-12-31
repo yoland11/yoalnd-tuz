@@ -15,10 +15,12 @@ import {
   mergeLead,
   messagingWindow,
 } from "../src/lib/ai-customer-service";
-import { buildSendBody, parseInstagramWebhook, sendEndpoint, sendInstagramMessage, verifyMetaSignature, MetaInstagramError } from "../src/server/ai-cs-meta";
-import { composeWithClaude, parseComposedReply, toClaudeMessages } from "../src/server/ai-cs-claude";
+import { bookingGaps, bookingItemsFromCatalog, bookingReceipt, bookingTotal, buildBookingDraft, pickBookingService } from "../src/lib/ai-cs-booking";
+import { ATTACHMENT_PLACEHOLDER, buildSendBody, instagramReader, metaTime, parseInstagramWebhook, polledMessageEvent, sendEndpoint, sendInstagramMessage, verifyMetaSignature, MetaInstagramError } from "../src/server/ai-cs-meta";
+import { ClaudeApiError, composeWithClaude, parseComposedReply, REPLY_SCHEMA, toClaudeMessages } from "../src/server/ai-cs-claude";
 import { bannedPhrases, buildSystemPrompt, discountsAllowed, DEFAULT_PERSONA } from "../src/server/ai-cs-prompt";
 import { aiCustomerServiceRoute } from "../src/server/ai-cs-route";
+import { isPublicUrl } from "../src/server/ai-cs-store";
 import { isDestructiveMigrationSql } from "./lib/migration-safety.mjs";
 
 let passed = 0;
@@ -189,9 +191,27 @@ await test("Claude history alternates roles and structured output is sanitised",
   assert.equal(parsed.lead.eventDate, null);
   assert.equal(parsed.lead.budgetIqd, null);
   assert.deepEqual(parsed.catalogRefs, ["kp:1"]);
+  assert.equal(parsed.bookingConfirmed, false);
+  const booking = parseComposedReply({ reply: "x", booking_confirmed: true, booking_items: [{ ref: "kp:1", quantity: 1 }, { ref: "kp:1", quantity: 1 }, { ref: "p:2", quantity: 0 }, { ref: "p:3", quantity: 2.5 }, { ref: "p:4", quantity: 3 }], lead: { event_type: "حنة", event_time: "7pm" } });
+  assert.deepEqual(booking.bookingItems, [{ ref: "kp:1", quantity: 1 }, { ref: "p:4", quantity: 3 }], "a repeated line never doubles, bad quantities are dropped");
+  assert.equal(booking.lead.eventType, "henna");
+  assert.equal(booking.lead.eventTime, null);
 });
 
-await test("Claude tool loop: availability lookup then compose_reply, usage summed", async () => {
+await test("reply schema follows the structured output rules", () => {
+  const walk = (node: any, path: string) => {
+    if (!node || typeof node !== "object") return;
+    if (node.type === "object") {
+      assert.equal(node.additionalProperties, false, `${path} is closed`);
+      assert.deepEqual([...node.required].sort(), Object.keys(node.properties).sort(), `${path} requires every field`);
+    }
+    for (const banned of ["minimum", "maximum", "maxItems", "minLength", "maxLength", "oneOf", "nullable"]) assert.ok(!(banned in node) || path.endsWith(".properties"), `${path} avoids ${banned}`);
+    for (const [key, value] of Object.entries(node)) walk(value, `${path}.${key}`);
+  };
+  walk(REPLY_SCHEMA, "reply");
+});
+
+await test("Claude loop: availability lookup, then a structured answer; usage summed", async () => {
   process.env.ANTHROPIC_API_KEY = "test-key";
   const calls: any[] = [];
   const fake = (async (_url: string, init: any) => {
@@ -200,7 +220,7 @@ await test("Claude tool loop: availability lookup then compose_reply, usage summ
     const content =
       calls.length === 1
         ? [{ type: "tool_use", id: "t1", name: "check_availability", input: { date: "2027-02-14" } }]
-        : [{ type: "tool_use", id: "t2", name: "compose_reply", input: { reply: "التاريخ يبين متاح مبدئياً", language: "ar", classification: "booking_interest", needs_human: false, lead: {}, catalog_refs: [], gallery_refs: [], wants_booking_request: false, summary: "يسأل عن 14 شباط" } }];
+        : [{ type: "thinking", thinking: "", signature: "s" }, { type: "text", text: JSON.stringify({ reply: "التاريخ يبين متاح مبدئياً", language: "ar", classification: "booking_interest", needs_human: false, lead: {}, catalog_refs: [], gallery_refs: [], wants_booking_request: false, summary: "يسأل عن 14 شباط" }) }];
     return new Response(JSON.stringify({ content, usage: { input_tokens: 100, output_tokens: 20 } }), { status: 200 });
   }) as unknown as typeof fetch;
   const looked: string[] = [];
@@ -217,9 +237,142 @@ await test("Claude tool loop: availability lookup then compose_reply, usage summ
   assert.deepEqual(looked, ["2027-02-14"]);
   assert.equal(result.reply.classification, "booking_interest");
   assert.deepEqual(result.usage, { inputTokens: 200, outputTokens: 40 });
-  assert.equal(calls[0].tool_choice.type, "any");
+  assert.equal(calls[0].tool_choice.type, "auto", "current models reject a forced tool");
+  assert.equal(calls[0].output_config.format.type, "json_schema");
+  assert.equal(calls[0].output_config.effort, "medium");
   assert.equal(calls[1].messages.at(-1).content[0].type, "tool_result");
+  assert.deepEqual([calls[1].system, calls[1].tools, calls[1].messages[0]], [calls[0].system, calls[0].tools, calls[0].messages[0]], "earlier turns stay identical between rounds");
   assert.equal(calls[0].headers, undefined);
+});
+
+await test("Claude failures: refusal goes to staff, cut-off answers retry, endless lookups stop, cost is kept", async () => {
+  const run = (reply: (body: any) => any, model = "claude-sonnet-5-6") => {
+    const bodies: any[] = [];
+    const promise = composeWithClaude({
+      model,
+      system: "s",
+      history: [{ role: "customer", text: "هلا" }],
+      availability: async () => ({ status: "no_bookings_yet" }),
+      fetcher: (async (_url: string, init: any) => {
+        bodies.push(JSON.parse(init.body));
+        return Response.json({ usage: { input_tokens: 10, output_tokens: 5 }, ...reply(bodies.at(-1)) });
+      }) as any,
+    }).then(() => null, (cause: ClaudeApiError) => cause);
+    return promise.then((cause) => ({ cause, bodies }));
+  };
+  const refused = await run(() => ({ stop_reason: "refusal", content: [] }));
+  assert.deepEqual([refused.cause?.code, refused.cause?.retryable, refused.cause?.usage?.inputTokens], ["CLAUDE_REFUSED", false, 10]);
+  for (const stop of ["max_tokens", "schema_enforcement_failed"]) {
+    const cut = await run(() => ({ stop_reason: stop, content: [{ type: "text", text: '{"reply":"هل' }] }));
+    assert.deepEqual([cut.cause?.code, cut.cause?.retryable], ["CLAUDE_INVALID_OUTPUT", true]);
+  }
+  const looping = await run(() => ({ stop_reason: "tool_use", content: [{ type: "tool_use", id: "t", name: "check_availability", input: { date: "2027-02-14" } }] }));
+  assert.equal(looping.bodies.length, 4);
+  assert.equal(looping.bodies.at(-1).tool_choice.type, "none");
+  assert.equal(looping.cause?.usage?.inputTokens, 40);
+  const older = await run(() => ({ stop_reason: "refusal", content: [] }), "claude-haiku-4-5");
+  assert.equal(older.bodies[0].output_config.effort, undefined, "4.5 models reject effort");
+});
+
+const catalog = [
+  { ref: "kp:1", group: "باقات", name: "باقة الحنة", priceIqd: 250000, description: "", bookAs: "kosha_package" as const },
+  { ref: "k:4", group: "كوشات", name: "كوشة ورد", priceIqd: 400000, description: "", bookAs: "kosha" as const },
+  { ref: "p:7", group: "تصوير", name: "سيشن خارجي", priceIqd: 100000, description: "", bookAs: "service_item" as const },
+  { ref: "p:8", group: "ورد", name: "مسكة", priceIqd: 35000, description: "", bookAs: "flower" as const },
+  { ref: "p:9", group: "توزيعات", name: "توزيعات حنة", priceIqd: 15000, description: "", bookAs: "gift" as const },
+  { ref: "s:2", group: "أقسام", name: "الصوت", priceIqd: null, description: "" },
+];
+const lead = mergeLead(null, { customerName: "سارة أحمد", phone: "0770 123 4567", eventType: "henna", eventDate: "2027-02-14", eventTime: "18:30", eventLocation: "قاعة طوز" });
+
+await test("booking rules: nothing is booked while a fact, a price or a bookable item is missing", () => {
+  const items = bookingItemsFromCatalog([{ ref: "kp:1", quantity: 5 }, { ref: "p:9", quantity: 3 }, { ref: "zz:1", quantity: 1 }], catalog);
+  assert.deepEqual(items.unknown, ["zz:1"]);
+  assert.equal(items.items[0].quantity, 1, "one kosha per booking");
+  assert.equal(bookingTotal(items.items), 295000);
+  const facts = { lead, eventDate: "2027-02-14", items: items.items, today: "2026-12-31" };
+  assert.deepEqual(bookingGaps(facts), []);
+  const gap = (over: Partial<typeof facts>) => bookingGaps({ ...facts, ...over }).join(" | ");
+  assert.match(gap({ lead: null }), /اسم الزبون.*موبايل.*نوع المناسبة/);
+  assert.match(gap({ lead: { ...lead, phone: "12345" } }), /موبايل/);
+  assert.match(gap({ eventDate: null }), /تاريخ/);
+  assert.match(gap({ eventDate: "2026-12-30" }), /مضى/);
+  assert.equal(gap({ eventDate: "2026-12-31" }), "", "today is still bookable");
+  assert.match(gap({ items: [] }), /الباقة أو الخدمة/);
+  assert.match(gap({ items: bookingItemsFromCatalog([{ ref: "s:2", quantity: 1 }], catalog).items }), /يدوياً.*الصوت/);
+  assert.match(gap({ items: bookingItemsFromCatalog([{ ref: "kp:1", quantity: 1 }, { ref: "k:4", quantity: 1 }], catalog).items }), /أكثر من كوشة/);
+  assert.match(gap({ items: [{ ...items.items[0], priceIqd: null }] }), /سعر غير محدد/);
+  assert.match(gap({ items: [{ ...items.items[1], quantity: 1000, priceIqd: 1_000_000 }] }), /أكبر من الحد/);
+  assert.throws(() => buildBookingDraft({ ...facts, lead: null, requestId: 1, conversationId: 1, eventLocation: null, notes: null }), /Incomplete/);
+});
+
+await test("booking draft writes the booking centre's own fields and its parts add up to the quoted total", () => {
+  const { items } = bookingItemsFromCatalog([{ ref: "kp:1", quantity: 1 }, { ref: "p:7", quantity: 2 }, { ref: "p:8", quantity: 1 }, { ref: "p:9", quantity: 3 }], catalog);
+  const draft = buildBookingDraft({ lead, eventDate: "2027-02-14", items, today: "2026-12-31", requestId: 11, conversationId: 22, eventLocation: "قاعة طوز", notes: null });
+  assert.equal(draft.phone, "9647701234567");
+  assert.equal(draft.total, 250000 + 200000 + 35000 + 45000);
+  assert.equal(draft.baseAmount, 250000 + 35000 + 45000);
+  assert.deepEqual(draft.serviceItems, [{ productId: 7, quantity: 2 }]);
+  assert.deepEqual(draft.departments, ["kosha", "photography", "flowers", "gifts"]);
+  const fields: any = draft.customFields;
+  assert.equal(fields.bookingCenterVersion, 2);
+  assert.deepEqual(fields.koshaSelection, { mode: "package", id: 1, name: "باقة الحنة", price: 250000 });
+  assert.deepEqual(fields.giftItems, [{ productId: 9, variantId: null, name: "توزيعات حنة", variantLabel: null, quantity: 3, unitPrice: 15000 }]);
+  assert.equal(fields.bookingCenterServices.find((s: any) => s.type === "flowers").amount, 35000);
+  assert.ok(!("paymentMethod" in fields), "no payment is recorded");
+  const receipt = bookingReceipt({ number: "S-1", eventDate: "2027-02-14", eventLocation: "قاعة طوز", items, total: draft.total });
+  assert.match(receipt, /530,000 د\.ع/);
+  assert.match(receipt, /بانتظار تأكيد الإدارة/);
+  assert.ok(receipt.length <= 1000);
+  const services = [{ id: 1, type: "sound", name: "Sound", nameAr: "صوت" }, { id: 2, type: "kosha", name: "Kosha", nameAr: "كوشات" }, { id: 3, type: "event", name: "Setup", nameAr: "تجهيز" }];
+  assert.equal(pickBookingService(["kosha"], services)?.id, 2);
+  assert.equal(pickBookingService(["gifts"], services)?.id, 3);
+  assert.equal(pickBookingService(["gifts"], []), null);
+});
+
+await test("inbox polling: messages, echoes, attachments and times are read like a webhook", async () => {
+  assert.equal(metaTime("2027-01-05T10:00:00+0000")?.toISOString(), "2027-01-05T10:00:00.000Z");
+  assert.equal(metaTime(1767182400)?.getTime(), 1767182400000);
+  assert.equal(metaTime("nonsense"), null);
+  const account = { externalAccountId: "1784", ids: ["1784", "99"], username: "alijan.nehad" };
+  const at = new Date(0);
+  const customer = polledMessageEvent({ id: "m1", created_time: "2027-01-05T10:00:00+0000", from: { id: "555", username: "sara" }, to: { data: [{ id: "1784" }] }, message: "هلا" }, account, at)!;
+  assert.deepEqual([customer.eventKey, customer.customerId, customer.isEcho, customer.text, customer.placeholder], ["ig:m1", "555", false, "هلا", undefined]);
+  for (const from of [{ id: "1784" }, { id: "99" }, { id: "7", username: "AliJan.Nehad" }]) {
+    const echo = polledMessageEvent({ id: "m2", from, to: { data: [{ id: "555" }] }, message: "أهلين" }, account, at)!;
+    assert.deepEqual([echo.isEcho, echo.customerId], [true, "555"]);
+  }
+  assert.equal(polledMessageEvent({ id: "m3", from: { id: "555" }, message: "" }, account, at)?.placeholder, ATTACHMENT_PLACEHOLDER);
+  assert.equal(polledMessageEvent({ id: "m4" }, account, at), null);
+
+  process.env.META_IG_GRAPH_VERSION = "v27.0";
+  process.env.META_IG_TOKEN_POLL = "tok";
+  const channel = { apiHost: "instagram" as const, externalAccountId: "1784", pageId: null, tokenEnv: "META_IG_TOKEN_POLL" };
+  const urls: string[] = [];
+  const times: number[] = [];
+  const reader = (reply: (url: string) => Response) => instagramReader(channel, { gapMs: 30, fetcher: (async (url: string, init: any) => {
+    urls.push(url);
+    times.push(Date.now());
+    assert.equal(init.headers.Authorization, "Bearer tok");
+    return reply(url);
+  }) as any });
+  const pages = reader((url) => Response.json(url.includes("after=p2")
+    ? { data: [{ id: "c1", updated_time: "2027-01-05T09:00:00+0000" }, { id: "old", updated_time: "2026-01-01T00:00:00+0000" }] }
+    : { data: [{ id: "c2", updated_time: 1799150000 }], paging: { cursors: { after: "p2" } } }));
+  assert.deepEqual((await pages.conversationsSince(new Date("2027-01-01T00:00:00Z"))).map((c) => c.id).sort(), ["c1", "c2"], "follows pages, stops at old conversations");
+  assert.ok(times[1] - times[0] >= 25, "calls are spaced for Meta's limit");
+  assert.ok(urls.every((u) => u.startsWith("https://graph.instagram.com/v27.0/") && !u.includes("tok")), "the token never travels in the address");
+  const failing = (status: number, code: number) => reader(() => Response.json({ error: { code, message: "tok" } }, { status })).me().then(() => null, (e: MetaInstagramError) => e);
+  const expired = await failing(400, 190);
+  assert.deepEqual([expired?.code, expired?.retryable], ["META_IG_TOKEN_EXPIRED", false]);
+  assert.match(expired!.message, /META_IG_TOKEN_POLL/);
+  assert.equal((await failing(400, 100))?.retryable, false);
+  assert.equal((await failing(400, 4))?.retryable, true, "rate limits retry");
+  assert.equal((await failing(503, 2))?.retryable, true);
+});
+
+await test("private shop addresses are never sent to customers", () => {
+  for (const url of ["https://ajn.local", "https://localhost:18443", "https://192.168.0.181:18443/x.jpg", "https://10.0.0.2", "https://172.20.1.1", "https://shop", "http://ajn.test", "/local.jpg", ""]) assert.equal(isPublicUrl(url), false, url);
+  for (const url of ["https://ajn.test", "https://cdn.example.com/a.jpg", "https://172.217.0.1/a"]) assert.equal(isPublicUrl(url), true, url);
 });
 
 await test("Instagram send: endpoints, HUMAN_AGENT tag, token from env only, window errors", async () => {
@@ -253,13 +406,16 @@ await test("route boundary: 401 without session, 403 without ai_cs permissions, 
     new Request(`https://ajn.test/api/admin/ai-customer-service/${path}`, { method, headers: { "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
   const anon = await aiCustomerServiceRoute(request("GET", ""), [], null, neverDb);
   assert.equal(anon.status, 401);
-  const viewerless = { id: 1, name: "x", role: "employee", canView: false, canReply: false, canManage: false };
+  const viewerless = { id: 1, name: "x", role: "employee", canView: false, canReply: false, canManage: false, canBook: false };
   assert.equal((await aiCustomerServiceRoute(request("GET", ""), [], viewerless, neverDb)).status, 403);
   const replier = { ...viewerless, canView: true, canReply: true };
   const simulate = await aiCustomerServiceRoute(request("POST", "simulate", { turns: [{ role: "customer", text: "هلا" }] }), ["simulate"], replier, neverDb);
   assert.equal(simulate.status, 403);
   const settings = await aiCustomerServiceRoute(request("POST", "settings", { version: 1 }), ["settings"], replier, neverDb);
   assert.equal(settings.status, 403);
+  const manager = { ...replier, canManage: true };
+  assert.equal((await aiCustomerServiceRoute(request("POST", "booking-requests/1/book", { version: 1 }), ["booking-requests", "1", "book"], manager, neverDb)).status, 403, "creating a booking needs AJN's booking permission");
+  assert.equal((await aiCustomerServiceRoute(request("POST", "booking-requests/1/book", { version: 1 }), ["booking-requests", "1", "book"], { ...manager, canBook: true }, neverDb)).status, 503);
   const payload = await settings.json();
   assert.equal(payload.code, "PERMISSION_DENIED");
   assert.ok(payload.requestId);
@@ -272,6 +428,8 @@ await test("migration 0145 is isolated, additive and private", () => {
   assert.ok(tables.length >= 12);
   assert.ok(tables.every((t) => t.startsWith("ai_cs_")), "only new ai_cs_* tables are created");
   for (const table of tables) assert.match(migration, new RegExp(`ALTER TABLE "${table}" ENABLE ROW LEVEL SECURITY`));
+  assert.match(migration, /"auto_booking" boolean NOT NULL DEFAULT false/, "automatic booking starts off");
+  assert.match(migration, /"ai_enabled" boolean NOT NULL DEFAULT false/, "the assistant starts off");
   assert.doesNotMatch(migration, /\b(?:token|secret|password)\b\s+(?:text|varchar)/i, "no credential columns");
 });
 

@@ -38,10 +38,12 @@ import {
   type AiCsLead,
   type AiCsMessageRow,
 } from "@/lib/ai-customer-service";
+import { bookingEventTypeLabel } from "@/lib/booking-event-types";
 import { adminFetch, apiErrorMessage } from "./_lib";
 import { EmptyState } from "./_layout";
 import {
   BookingRequestsPanel,
+  requestInvoiceHref,
   ReportsPanel,
   SettingsPanel,
   SimulatorPanel,
@@ -128,7 +130,7 @@ export default function AiCustomerServicePage() {
           {data ? <Inbox overview={data} initialId={deepLink} /> : <Skeleton className="h-[60vh] rounded-xl" />}
         </TabsContent>
         <TabsContent value="requests" className="mt-4">
-          <BookingRequestsPanel canManage={manage} />
+          <BookingRequestsPanel canManage={manage} canBook={manage && (data?.capabilities.canBook ?? false)} autoBooking={data?.settings.autoBooking ?? false} />
         </TabsContent>
         <TabsContent value="training" className="mt-4">
           <TrainingPanel canManage={manage} />
@@ -618,7 +620,9 @@ function SidePanel({ detail, canReply, onChanged }: { detail: Detail; canReply: 
   const fields: Array<[string, string | null]> = lead
     ? [
         ["الاسم", lead.customerName],
+        ["المناسبة", lead.eventType ? bookingEventTypeLabel(lead.eventType) : null],
         ["تاريخ المناسبة", lead.eventDate ?? lead.eventDateText],
+        ["الوقت", lead.eventTime],
         ["المكان", lead.eventLocation],
         ["الخدمات", lead.services.join("، ") || null],
         ["الميزانية", lead.budgetIqd != null ? formatIqd(lead.budgetIqd) : null],
@@ -638,6 +642,7 @@ function SidePanel({ detail, canReply, onChanged }: { detail: Detail; canReply: 
         ) : (
           <p className="text-xs text-muted-foreground">لم يذكر الزبون تفاصيل بعد. لا نفترض أي معلومة غير مذكورة.</p>
         )}
+        <p className="mt-2 border-t border-border/40 pt-2 text-[11px] text-muted-foreground">معرّف إنستغرام: <span dir="ltr" className="select-all font-mono">{detail.conversation.externalUserId}</span></p>
       </Card>
 
       <Card title="ملف الزبون في النظام" icon={<UserRound className="h-4 w-4" />}>
@@ -678,7 +683,8 @@ function SidePanel({ detail, canReply, onChanged }: { detail: Detail; canReply: 
           <ul className="space-y-1 text-xs">
             {detail.requests.map((r) => (
               <li key={r.id} className="rounded-lg bg-muted/50 px-2 py-1">
-                #{r.id} · {r.eventDate ?? "بدون تاريخ"} · {formatIqd(r.estimatedTotalIqd)} · <b>{r.status === "pending" ? "بانتظار الإدارة" : r.status === "approved" ? "معتمد" : "مرفوض"}</b>
+                #{r.id} · {r.eventDate ?? "بدون تاريخ"} · {formatIqd(r.estimatedTotalIqd)} · <b>{r.status === "pending" ? "بانتظار الإدارة" : r.status === "approved" ? `الحجز ${r.bookingNumber ?? ""}` : r.status === "cancelled" ? "ملغي" : "مرفوض"}</b>
+                {requestInvoiceHref(r) && <> · <a className="text-primary underline" href={requestInvoiceHref(r)!}>الفاتورة</a></>}
               </li>
             ))}
           </ul>

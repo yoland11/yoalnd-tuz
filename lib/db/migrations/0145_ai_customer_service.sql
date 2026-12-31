@@ -1,7 +1,7 @@
 -- AJN AI customer service centre (Instagram first, Messenger/WhatsApp ready).
--- Isolated additive storage only: no booking, financial, inventory or Cash Box
--- writes. Provider credentials are never stored here; channels name the
--- environment variable that holds their token.
+-- Isolated additive storage only: this migration touches no booking, financial,
+-- inventory or Cash Box table. Provider credentials are never stored here;
+-- channels name the environment variable that holds their token.
 
 CREATE TABLE IF NOT EXISTS "ai_cs_settings" (
   "id" smallint PRIMARY KEY DEFAULT 1,
@@ -11,13 +11,14 @@ CREATE TABLE IF NOT EXISTS "ai_cs_settings" (
   "test_contact_ids" jsonb NOT NULL DEFAULT '[]'::jsonb,
   "daily_cap_usd" numeric(10, 2) NOT NULL DEFAULT 5,
   "monthly_cap_usd" numeric(10, 2) NOT NULL DEFAULT 60,
-  "model" varchar(80) NOT NULL DEFAULT 'claude-sonnet-4-5',
-  "input_usd_per_mtok" numeric(10, 4) NOT NULL DEFAULT 3,
-  "output_usd_per_mtok" numeric(10, 4) NOT NULL DEFAULT 15,
+  "model" varchar(80) NOT NULL DEFAULT 'claude-sonnet-5-6',
+  "input_usd_per_mtok" numeric(10, 4) NOT NULL DEFAULT 2,
+  "output_usd_per_mtok" numeric(10, 4) NOT NULL DEFAULT 10,
   "human_agent_tag" boolean NOT NULL DEFAULT false,
   "staff_lock_minutes" integer NOT NULL DEFAULT 30,
   "max_images_per_reply" integer NOT NULL DEFAULT 3,
   "catalog_category_ids" jsonb NOT NULL DEFAULT '[]'::jsonb,
+  "auto_booking" boolean NOT NULL DEFAULT false,
   "version" integer NOT NULL DEFAULT 1,
   "updated_by" integer REFERENCES "staff"("id") ON DELETE SET NULL,
   "updated_at" timestamptz NOT NULL DEFAULT now(),
@@ -43,6 +44,11 @@ CREATE TABLE IF NOT EXISTS "ai_cs_channels" (
   "mode_override" varchar(12),
   "enabled" boolean NOT NULL DEFAULT false,
   "brand_note" text NOT NULL DEFAULT '',
+  "inbox_mode" varchar(8) NOT NULL DEFAULT 'poll',
+  "poll_since" timestamptz,
+  "poll_cursor" timestamptz,
+  "last_poll_at" timestamptz,
+  "poll_error" text,
   "version" integer NOT NULL DEFAULT 1,
   "created_by" integer REFERENCES "staff"("id") ON DELETE SET NULL,
   "created_at" timestamptz NOT NULL DEFAULT now(),
@@ -51,6 +57,7 @@ CREATE TABLE IF NOT EXISTS "ai_cs_channels" (
   CONSTRAINT "ai_cs_channels_host_ck" CHECK ("api_host" IN ('instagram', 'facebook')),
   CONSTRAINT "ai_cs_channels_token_env_ck" CHECK ("token_env" ~ '^[A-Z][A-Z0-9_]{2,79}$'),
   CONSTRAINT "ai_cs_channels_mode_ck" CHECK ("mode_override" IS NULL OR "mode_override" IN ('auto', 'assist', 'manual')),
+  CONSTRAINT "ai_cs_channels_inbox_ck" CHECK ("inbox_mode" IN ('poll', 'webhook')),
   CONSTRAINT "ai_cs_channels_version_ck" CHECK ("version" > 0)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS "ai_cs_channels_account_uq" ON "ai_cs_channels" ("platform", "external_account_id");
@@ -171,8 +178,10 @@ CREATE TABLE IF NOT EXISTS "ai_cs_leads" (
   "id" serial PRIMARY KEY,
   "conversation_id" integer NOT NULL REFERENCES "ai_cs_conversations"("id") ON DELETE RESTRICT,
   "customer_name" text,
+  "event_type" varchar(20),
   "event_date" date,
   "event_date_text" text,
+  "event_time" varchar(5),
   "event_location" text,
   "services" jsonb NOT NULL DEFAULT '[]'::jsonb,
   "budget_iqd" numeric(14, 0),
@@ -204,6 +213,9 @@ CREATE TABLE IF NOT EXISTS "ai_cs_booking_requests" (
   "booking_id" integer,
   "tracking_url" text,
   "tracking_sent_at" timestamptz,
+  "customer_confirmed" boolean NOT NULL DEFAULT false,
+  "auto_booked" boolean NOT NULL DEFAULT false,
+  "booking_error" text,
   "version" integer NOT NULL DEFAULT 1,
   "created_at" timestamptz NOT NULL DEFAULT now(),
   "updated_at" timestamptz NOT NULL DEFAULT now(),
@@ -214,6 +226,8 @@ CREATE TABLE IF NOT EXISTS "ai_cs_booking_requests" (
   CONSTRAINT "ai_cs_booking_requests_version_ck" CHECK ("version" > 0)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS "ai_cs_booking_requests_open_uq" ON "ai_cs_booking_requests" ("conversation_id") WHERE "status" = 'pending';
+-- Durable guard against booking the same date twice from one conversation.
+CREATE UNIQUE INDEX IF NOT EXISTS "ai_cs_booking_requests_date_uq" ON "ai_cs_booking_requests" ("conversation_id", "event_date") WHERE "status" IN ('pending', 'approved');
 CREATE INDEX IF NOT EXISTS "ai_cs_booking_requests_status_idx" ON "ai_cs_booking_requests" ("status", "created_at" DESC);
 
 CREATE TABLE IF NOT EXISTS "ai_cs_notes" (

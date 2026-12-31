@@ -8,7 +8,7 @@ export type Overview = {
   spent: { today: number; month: number };
   queue: Array<{ status: string; n: number; oldest: string | null }>;
   config: Record<string, boolean>;
-  capabilities: { canReply: boolean; canManage: boolean };
+  capabilities: { canReply: boolean; canManage: boolean; canBook: boolean };
 };
 
 export const fmtTime = (value: string | null) =>

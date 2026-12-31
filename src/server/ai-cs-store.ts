@@ -2,8 +2,9 @@
  * AJN AI customer service — PostgreSQL access. All statements target the
  * isolated ai_cs_* tables from migration 0145, plus read-only lookups of the
  * existing catalog, customers and bookings. The only writes outside ai_cs_*
- * are rows in the existing admin_activity_logs (audit) and notifications
- * tables, exactly as other AJN modules write them.
+ * made here are rows in the existing admin_activity_logs (audit) and
+ * notifications tables, exactly as other AJN modules write them. Real bookings
+ * are created only by the booking centre's own path (see api.ts).
  */
 import { sql, type SQL } from "drizzle-orm";
 import {
@@ -12,6 +13,7 @@ import {
   isMode,
   messagingWindow,
   type AiCsActor,
+  type AiCsBookAs,
   type AiCsCatalogItem,
   type AiCsChannel,
   type AiCsConversationRow,
@@ -20,6 +22,9 @@ import {
   type AiCsMessageRow,
   type AiCsSettings,
 } from "../lib/ai-customer-service";
+import { bookingGaps, type AiCsBookingItem } from "../lib/ai-cs-booking";
+import { normalizeBookingEventType } from "../lib/booking-event-types";
+import { shortBookingNumber } from "../lib/booking-number";
 import { channelTokenConfigured } from "./ai-cs-meta";
 
 export interface AiCsExecutor {
@@ -85,13 +90,14 @@ export function mapSettings(r: any): AiCsSettings {
     testContactIds: arr(r.test_contact_ids).map(String),
     dailyCapUsd: num(r.daily_cap_usd),
     monthlyCapUsd: num(r.monthly_cap_usd),
-    model: String(r.model || "claude-sonnet-4-5"),
-    inputUsdPerMtok: num(r.input_usd_per_mtok, 3),
-    outputUsdPerMtok: num(r.output_usd_per_mtok, 15),
+    model: String(r.model || "claude-sonnet-5-6"),
+    inputUsdPerMtok: num(r.input_usd_per_mtok, 2),
+    outputUsdPerMtok: num(r.output_usd_per_mtok, 10),
     humanAgentTag: r.human_agent_tag === true,
     staffLockMinutes: num(r.staff_lock_minutes, 30),
     maxImagesPerReply: num(r.max_images_per_reply, 3),
     catalogCategoryIds: arr(r.catalog_category_ids).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0),
+    autoBooking: r.auto_booking === true,
     version: num(r.version, 1),
     updatedAt: iso(r.updated_at),
   };
@@ -117,6 +123,9 @@ export function mapChannel(r: any): AiCsChannel {
     modeOverride: isMode(r.mode_override) ? r.mode_override : null,
     enabled: r.enabled === true,
     brandNote: String(r.brand_note ?? ""),
+    inboxMode: r.inbox_mode === "webhook" ? "webhook" : "poll",
+    lastPollAt: iso(r.last_poll_at),
+    pollError: r.poll_error ?? null,
     version: num(r.version, 1),
   };
 }
@@ -158,12 +167,12 @@ export async function audit(
 
 export async function notifyStaff(
   ex: AiCsExecutor,
-  input: { type: string; title: string; body: string; conversationId: number },
+  input: { type: string; title: string; body: string; conversationId: number | null },
 ) {
   await ex.execute(sql`
     INSERT INTO notifications (audience_type, type, title, body, entity_type, entity_id, href, metadata)
     VALUES ('admin', ${input.type.slice(0, 60)}, ${input.title}, ${input.body.slice(0, 500)}, 'ai_cs_conversation', ${input.conversationId},
-            ${`/admin/ai-customer-service?conversation=${input.conversationId}`}, ${JSON.stringify({ module: "ai_customer_service" })}::jsonb)`);
+            ${input.conversationId ? `/admin/ai-customer-service?conversation=${input.conversationId}` : "/admin/ai-customer-service"}, ${JSON.stringify({ module: "ai_customer_service" })}::jsonb)`);
 }
 
 // ---------------------------------------------------------------------------
@@ -235,11 +244,11 @@ export async function enqueueJob(ex: AiCsExecutor, kind: "reply" | "send", conve
 
 export type ClaimedJob = { id: number; kind: "reply" | "send"; conversationId: number; messageId: number; attempts: number };
 
-/** Claim due jobs; a crashed worker's lease expires after two minutes. */
+/** Claim due jobs; a crashed worker's lease expires after four minutes (longer than one full Claude reply). */
 export async function claimJobs(ex: AiCsExecutor, limit: number): Promise<ClaimedJob[]> {
   const claimed = await rows(
     ex,
-    sql`UPDATE ai_cs_jobs SET status = 'running', attempts = attempts + 1, locked_until = now() + interval '2 minutes'
+    sql`UPDATE ai_cs_jobs SET status = 'running', attempts = attempts + 1, locked_until = now() + interval '4 minutes'
         WHERE id IN (
           SELECT id FROM ai_cs_jobs
           WHERE run_after <= now() AND (status = 'queued' OR (status = 'running' AND locked_until < now()))
@@ -279,7 +288,7 @@ export async function loadReplyContext(ex: AiCsExecutor, conversationId: number)
 export async function recentHistory(ex: AiCsExecutor, conversationId: number, limit = 30) {
   const list = await rows(
     ex,
-    sql`SELECT id, direction, sender, body, attachments, status, created_at FROM (
+    sql`SELECT id, direction, sender, body, attachments, status, reply_to_id, created_at FROM (
           SELECT * FROM ai_cs_messages
           WHERE conversation_id = ${conversationId} AND (direction = 'in' OR status = 'sent')
           ORDER BY created_at DESC, id DESC LIMIT ${limit}) recent
@@ -293,7 +302,9 @@ export async function readLead(ex: AiCsExecutor, conversationId: number): Promis
   if (!r) return null;
   return {
     customerName: r.customer_name ?? null,
-    eventDate: r.event_date ? String(r.event_date instanceof Date ? r.event_date.toISOString().slice(0, 10) : r.event_date).slice(0, 10) : null,
+    eventType: normalizeBookingEventType(r.event_type),
+    eventTime: r.event_time ?? null,
+    eventDate: dateOnly(r.event_date),
     eventDateText: r.event_date_text ?? null,
     eventLocation: r.event_location ?? null,
     services: arr(r.services).map(String),
@@ -306,11 +317,11 @@ export async function readLead(ex: AiCsExecutor, conversationId: number): Promis
 
 export async function saveLead(ex: AiCsExecutor, conversationId: number, lead: AiCsLead) {
   await ex.execute(sql`
-    INSERT INTO ai_cs_leads (conversation_id, customer_name, event_date, event_date_text, event_location, services, budget_iqd, guests, phone, notes)
-    VALUES (${conversationId}, ${lead.customerName}, ${lead.eventDate}, ${lead.eventDateText}, ${lead.eventLocation},
-            ${JSON.stringify(lead.services)}::jsonb, ${lead.budgetIqd}, ${lead.guests}, ${lead.phone}, ${lead.notes})
+    INSERT INTO ai_cs_leads (conversation_id, customer_name, event_type, event_time, event_date, event_date_text, event_location, services, budget_iqd, guests, phone, notes)
+    VALUES (${conversationId}, ${lead.customerName}, ${lead.eventType}, ${lead.eventTime}, ${lead.eventDate}, ${lead.eventDateText}, ${lead.eventLocation},
+            ${JSON.stringify(lead.services)}::jsonb, ${lead.budgetIqd}, ${lead.guests}, ${lead.phone?.slice(0, 20) ?? null}, ${lead.notes})
     ON CONFLICT (conversation_id) DO UPDATE SET
-      customer_name = EXCLUDED.customer_name, event_date = EXCLUDED.event_date, event_date_text = EXCLUDED.event_date_text,
+      customer_name = EXCLUDED.customer_name, event_type = EXCLUDED.event_type, event_time = EXCLUDED.event_time, event_date = EXCLUDED.event_date, event_date_text = EXCLUDED.event_date_text,
       event_location = EXCLUDED.event_location, services = EXCLUDED.services, budget_iqd = EXCLUDED.budget_iqd,
       guests = EXCLUDED.guests, phone = EXCLUDED.phone, notes = EXCLUDED.notes, updated_at = now()`);
 }
@@ -332,6 +343,16 @@ const money = (value: unknown) => {
 };
 const clip = (value: unknown, length: number) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, length);
 
+const PHOTO_WORDS = /تصوير|فيديو|فديو|سيشن|ريلز|كاميرا|photo|video|reel/i;
+const GIFT_WORDS = /توزيع|هدايا|هدية|هديه|gift/i;
+/** Which booking line a store item becomes; anything unclear is booked by staff. */
+function productBookAs(r: any): AiCsBookAs | null {
+  if (r.is_ready_made_bouquet === true) return "flower";
+  const words = `${r.name_ar ?? ""} ${r.name ?? ""} ${r.category ?? ""}`;
+  if (r.item_type === "service" && String(r.service_unit ?? "").trim() && PHOTO_WORDS.test(words)) return "service_item";
+  return r.item_type !== "service" || GIFT_WORDS.test(words) ? "gift" : null;
+}
+
 /**
  * The exact prices the assistant may quote. Everything comes from existing
  * AJN tables; nothing here is invented or edited.
@@ -341,6 +362,7 @@ export async function readCatalog(ex: AiCsExecutor, categoryIds: number[]): Prom
   for (const r of await rows(ex, sql`SELECT id, name, price, description, features, badge_text FROM kosha_packages WHERE is_active ORDER BY sort_order, id LIMIT 60`))
     items.push({
       ref: `kp:${r.id}`,
+      bookAs: "kosha_package",
       group: "باقات الكوشات",
       name: clip(r.name, 120),
       priceIqd: money(r.price),
@@ -349,6 +371,7 @@ export async function readCatalog(ex: AiCsExecutor, categoryIds: number[]): Prom
   for (const r of await rows(ex, sql`SELECT id, name, price, description, availability_status FROM koshas WHERE is_active ORDER BY is_featured DESC, sort_order, id LIMIT 60`))
     items.push({
       ref: `k:${r.id}`,
+      bookAs: "kosha",
       group: "الكوشات",
       name: clip(r.name, 120),
       priceIqd: money(r.price),
@@ -359,7 +382,7 @@ export async function readCatalog(ex: AiCsExecutor, categoryIds: number[]): Prom
     : sql``;
   for (const r of await rows(
     ex,
-    sql`SELECT p.id, p.name_ar, p.name, p.price, p.description_ar, p.item_type, p.service_unit, c.name_ar AS category
+    sql`SELECT p.id, p.name_ar, p.name, p.price, p.description_ar, p.item_type, p.service_unit, p.is_ready_made_bouquet, c.name_ar AS category
         FROM products p LEFT JOIN categories c ON c.id = p.category_id
         WHERE p.is_active AND p.archived_at IS NULL AND NOT p.is_asset
           AND (p.item_type = 'service' OR p.is_ready_made_bouquet ${categoryFilter})
@@ -367,6 +390,7 @@ export async function readCatalog(ex: AiCsExecutor, categoryIds: number[]): Prom
   ))
     items.push({
       ref: `p:${r.id}`,
+      bookAs: productBookAs(r),
       group: clip(r.category || (r.item_type === "service" ? "خدمات" : "منتجات"), 60),
       name: clip(r.name_ar || r.name, 120),
       priceIqd: money(r.price),
@@ -379,11 +403,29 @@ export async function readCatalog(ex: AiCsExecutor, categoryIds: number[]): Prom
   return items;
 }
 
+/** Instagram and its customers cannot open the shop's private network. */
+export function isPublicUrl(url: string): boolean {
+  try {
+    const { protocol, hostname } = new URL(url);
+    return (
+      protocol === "https:" &&
+      hostname.includes(".") &&
+      !/\.(?:local|localhost|lan|home|internal)$/i.test(hostname) &&
+      !/^(?:127\.|10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+/** APP_BASE_URL when customers can open it; null on the shop's local server. */
+export function publicBaseUrl(): string | null {
+  const base = process.env.APP_BASE_URL?.trim().replace(/\/$/, "") ?? "";
+  return isPublicUrl(base) ? base : null;
+}
 export function absoluteMediaUrl(url: string): string | null {
-  if (/^https:\/\//.test(url)) return url;
-  const base = process.env.APP_BASE_URL?.replace(/\/$/, "");
-  if (base && /^https:\/\//.test(base) && url.startsWith("/")) return `${base}${url}`;
-  return null;
+  const base = publicBaseUrl();
+  const absolute = url.startsWith("/") && base ? `${base}${url}` : url;
+  return isPublicUrl(absolute) ? absolute : null;
 }
 
 export async function readGallery(ex: AiCsExecutor): Promise<AiCsGalleryItem[]> {
@@ -406,8 +448,7 @@ export async function readGallery(ex: AiCsExecutor): Promise<AiCsGalleryItem[]> 
 export async function dateAvailability(ex: AiCsExecutor, date: string) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)))
     return { date, status: "invalid", note: "تاريخ غير صالح" };
-  const today = new Date().toISOString().slice(0, 10);
-  if (date < today) return { date, status: "past", note: "التاريخ مضى" };
+  if (date < baghdadToday()) return { date, status: "past", note: "التاريخ مضى" };
   const service = await one(
     ex,
     sql`SELECT count(*)::int AS n FROM service_orders
@@ -581,9 +622,7 @@ export async function conversationDetail(ex: AiCsExecutor, settings: AiCsSetting
     await rows(ex, sql`SELECT n.id, n.body, n.created_at, s.full_name FROM ai_cs_notes n LEFT JOIN staff s ON s.id = n.staff_id WHERE n.conversation_id = ${id} ORDER BY n.created_at DESC LIMIT 100`)
   ).map((n) => ({ id: num(n.id), body: String(n.body), staffName: n.full_name ?? null, createdAt: iso(n.created_at) }));
   const lead = await readLead(ex, id);
-  const requests = (
-    await rows(ex, sql`SELECT * FROM ai_cs_booking_requests WHERE conversation_id = ${id} ORDER BY created_at DESC LIMIT 20`)
-  ).map(mapBookingRequest);
+  const requests = (await bookingRequestRows(ex, sql`r.conversation_id = ${id}`, 20)).map(mapBookingRequest);
   let customer: any = null;
   let bookings: any[] = [];
   if (conversation.customerId) {
@@ -625,20 +664,57 @@ export async function customerBookings(ex: AiCsExecutor, customerId: number) {
   }));
 }
 
+/** Booking requests with the lead facts and the real booking they are linked to. */
+export function bookingRequestRows(ex: AiCsExecutor, where: SQL, limit: number) {
+  return rows(
+    ex,
+    sql`SELECT r.*, ct.display_name, ct.username, ct.external_user_id, l.customer_name, l.phone, l.event_type, l.event_time,
+          CASE WHEN r.booking_source = 'service' THEN so.tracking_code ELSE kb.tracking_code END AS booking_tracking_code,
+          CASE WHEN r.booking_source = 'service' THEN so.status ELSE kb.status END AS booking_status
+        FROM ai_cs_booking_requests r
+        JOIN ai_cs_conversations c ON c.id = r.conversation_id JOIN ai_cs_contacts ct ON ct.id = c.contact_id
+        LEFT JOIN ai_cs_leads l ON l.conversation_id = r.conversation_id
+        LEFT JOIN service_orders so ON r.booking_source = 'service' AND so.id = r.booking_id
+        LEFT JOIN kosha_bookings kb ON r.booking_source = 'kosha' AND kb.id = r.booking_id
+        WHERE ${where} ORDER BY r.created_at DESC, r.id DESC LIMIT ${limit}`,
+  );
+}
+
+/** A PostgreSQL date as text; a Date from the driver is local midnight, so never go through UTC. */
+const dateOnly = (value: unknown) => (value ? (value instanceof Date ? new Intl.DateTimeFormat("en-CA").format(value) : String(value).slice(0, 10)) : null);
+export const baghdadToday = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Baghdad" }).format(new Date());
+
+/** Stored request lines, tolerating a missing quantity. */
+export function requestItems(value: unknown): AiCsBookingItem[] {
+  return arr(value).map((i) => ({ ref: String(i?.ref ?? ""), name: String(i?.name ?? ""), quantity: Math.max(1, num(i?.quantity, 1)), priceIqd: i?.priceIqd == null ? null : num(i.priceIqd), bookAs: i?.bookAs ?? null }));
+}
+
 export function mapBookingRequest(r: any) {
+  const items = requestItems(r.items);
+  const eventDate = dateOnly(r.event_date);
+  const source = r.booking_source === "service" || r.booking_source === "kosha" ? (r.booking_source as "service" | "kosha") : null;
+  const lead = { customerName: r.customer_name ?? null, phone: r.phone ?? null, eventType: normalizeBookingEventType(r.event_type), eventTime: r.event_time ?? null };
   return {
+    lead,
+    gaps: r.status === "pending" ? bookingGaps({ lead: lead as AiCsLead, eventDate, items, today: baghdadToday() }) : [],
+    customerConfirmed: r.customer_confirmed === true,
+    autoBooked: r.auto_booked === true,
+    bookingError: r.booking_error ?? null,
+    bookingNumber: source ? shortBookingNumber(source, r.booking_id, r.booking_tracking_code) : null,
+    bookingStatus: r.booking_status ?? null,
+    contactName: r.customer_name || r.display_name || r.username || null,
     id: num(r.id),
     conversationId: num(r.conversation_id),
     status: r.status as "pending" | "approved" | "rejected" | "cancelled",
-    eventDate: r.event_date ? String(r.event_date instanceof Date ? r.event_date.toISOString().slice(0, 10) : r.event_date).slice(0, 10) : null,
+    eventDate,
     eventLocation: r.event_location ?? null,
-    items: arr(r.items),
+    items,
     estimatedTotalIqd: r.estimated_total_iqd == null ? null : num(r.estimated_total_iqd),
     availability: r.availability ?? {},
     notes: r.notes ?? null,
     decidedAt: iso(r.decided_at),
     decisionNote: r.decision_note ?? null,
-    bookingSource: r.booking_source ?? null,
+    bookingSource: source,
     bookingId: r.booking_id == null ? null : num(r.booking_id),
     trackingUrl: r.tracking_url ?? null,
     trackingSentAt: iso(r.tracking_sent_at),

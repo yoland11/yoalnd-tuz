@@ -83,6 +83,8 @@ export type AiCsActor = {
   canView: boolean;
   canReply: boolean;
   canManage: boolean;
+  /** The existing AJN "bookings" permission: may create a real booking. */
+  canBook: boolean;
 };
 
 export type AiCsSettings = {
@@ -99,6 +101,8 @@ export type AiCsSettings = {
   staffLockMinutes: number;
   maxImagesPerReply: number;
   catalogCategoryIds: number[];
+  /** Register a complete, customer-approved request as a real booking awaiting management confirmation. */
+  autoBooking: boolean;
   version: number;
   updatedAt: string | null;
 };
@@ -116,6 +120,10 @@ export type AiCsChannel = {
   modeOverride: AiCsMode | null;
   enabled: boolean;
   brandNote: string;
+  /** "poll": AJN asks Instagram for new messages (works on the shop PC, nothing is opened to the internet). */
+  inboxMode: "poll" | "webhook";
+  lastPollAt: string | null;
+  pollError: string | null;
   version: number;
 };
 
@@ -169,8 +177,11 @@ export type AiCsMessageRow = {
 
 export type AiCsLead = {
   customerName: string | null;
+  /** Key from BOOKING_EVENT_TYPES (engagement, henna, wedding…). */
+  eventType: string | null;
   eventDate: string | null;
   eventDateText: string | null;
+  eventTime: string | null;
   eventLocation: string | null;
   services: string[];
   budgetIqd: number | null;
@@ -179,6 +190,9 @@ export type AiCsLead = {
   notes: string | null;
 };
 
+/** How a catalogue item is written on a real booking; null = staff book it by hand. */
+export type AiCsBookAs = "kosha_package" | "kosha" | "service_item" | "flower" | "gift";
+
 export type AiCsCatalogItem = {
   /** Stable reference understood by the model, e.g. "kp:12" (kosha package). */
   ref: string;
@@ -186,6 +200,7 @@ export type AiCsCatalogItem = {
   name: string;
   priceIqd: number | null;
   description: string;
+  bookAs?: AiCsBookAs | null;
 };
 
 export type AiCsGalleryItem = { ref: string; title: string; category: string; url: string };
@@ -374,8 +389,10 @@ export function guardReply(reply: string, input: GuardInput): string[] {
 export function mergeLead(previous: AiCsLead | null, next: Partial<AiCsLead>): AiCsLead {
   const base: AiCsLead = previous ?? {
     customerName: null,
+    eventType: null,
     eventDate: null,
     eventDateText: null,
+    eventTime: null,
     eventLocation: null,
     services: [],
     budgetIqd: null,
@@ -396,8 +413,10 @@ export function mergeLead(previous: AiCsLead | null, next: Partial<AiCsLead>): A
     : base.services;
   return {
     customerName: text(next.customerName, base.customerName),
+    eventType: text(next.eventType, base.eventType),
     eventDate: date,
     eventDateText: text(next.eventDateText, base.eventDateText),
+    eventTime: text(next.eventTime, base.eventTime),
     eventLocation: text(next.eventLocation, base.eventLocation),
     services,
     budgetIqd: num(next.budgetIqd, base.budgetIqd),

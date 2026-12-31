@@ -15,6 +15,9 @@ const SWEEP_RETRY_MS = 60 * 60 * 1000;
 const SWEEP_CHECK_MS = 15 * 60 * 1000;
 const SWEEP_FIRST_CHECK_MS = 2 * 60 * 1000;
 const SWEEP_TIMEOUT_MS = 10 * 60 * 1000;
+// The Instagram assistant (AJN_AI_CS_TICK=on): ask for new messages this often; one round never overlaps the next.
+const ASSISTANT_EVERY_MS = 20 * 1000;
+const ASSISTANT_TIMEOUT_MS = 5 * 60 * 1000;
 
 function value(env, key) {
   return String(env[key] ?? "").trim();
@@ -129,6 +132,23 @@ export async function runDailySweep({ config, secret, log, fetchImpl = fetch, no
   return ok ? "completed" : "failed";
 }
 
+/** One assistant round. Returns its outcome as text, so the caller logs only when it changes. */
+export async function runAssistantRound({ config, secret, fetchImpl = fetch }) {
+  let response;
+  try {
+    response = await fetchImpl(`http://${config.host}:${config.port}/api/cron/ai-customer-service`, {
+      headers: { authorization: `Bearer ${secret}` },
+      signal: AbortSignal.timeout(ASSISTANT_TIMEOUT_MS),
+    });
+  } catch (error) {
+    return `failed (${error instanceof Error ? error.name : "request error"})`;
+  }
+  const result = await response.json().catch(() => null);
+  if (response.status !== 200) return `failed (HTTP ${response.status})`;
+  // Account problems (expired token, no internet) are explained to staff in the assistant's settings page.
+  return result?.inbox?.failed ? `running, ${result.inbox.failed} Instagram account(s) unreadable` : "running";
+}
+
 async function rotateLog(filePath) {
   const info = await stat(filePath).catch(() => null);
   if (!info || info.size < MAX_LOG_BYTES) return;
@@ -181,6 +201,18 @@ export async function runService(options = {}) {
   };
   const firstSweep = setTimeout(sweepTick, SWEEP_FIRST_CHECK_MS);
   const sweepTimer = setInterval(sweepTick, SWEEP_CHECK_MS);
+  let assistantBusy = false;
+  let assistantState = "";
+  const assistantTimer = value(env, "AJN_AI_CS_TICK") !== "on" ? null : setInterval(() => {
+    if (stopping || assistantBusy || !child) return;
+    assistantBusy = true;
+    runAssistantRound({ config, secret: sweepSecret })
+      .then((state) => {
+        if (state !== assistantState) writeStructured(log, state === "running" ? "info" : "error", `AJN Instagram assistant ${state}`);
+        assistantState = state;
+      })
+      .finally(() => { assistantBusy = false; });
+  }, ASSISTANT_EVERY_MS);
   // Brings the database back after a power cut left a stale postmaster.pid (see database-lock-guard.mjs).
   const stopDatabaseGuard = (options.startDatabaseGuard ?? startDatabaseLockGuard)({
     env, dataRoot: config.dataRoot, log: (level, text) => writeStructured(log, level, text),
@@ -190,6 +222,7 @@ export async function runService(options = {}) {
     stopping = true;
     clearTimeout(firstSweep);
     clearInterval(sweepTimer);
+    clearInterval(assistantTimer);
     stopDatabaseGuard();
     if (child && !child.killed) child.kill(signal);
     await writeStatus(config.statusFile, { restartCount, lastExit });
@@ -226,6 +259,7 @@ export async function runService(options = {}) {
 
   clearTimeout(firstSweep);
   clearInterval(sweepTimer);
+  clearInterval(assistantTimer);
   stopDatabaseGuard();
   log.end();
 }

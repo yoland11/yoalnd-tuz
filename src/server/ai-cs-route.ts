@@ -10,32 +10,41 @@ import {
   isClassification,
   isKnowledgeKind,
   isMode,
+  mergeLead,
   type AiCsActor,
 } from "../lib/ai-customer-service";
 import { claudeConfigured, ClaudeApiError, type ChatTurn } from "./ai-cs-claude";
+import { normalizeBookingEventType } from "../lib/booking-event-types";
+import { shortBookingNumber } from "../lib/booking-number";
+import { bookRequest, queueBookingReceipt, type AiCsBookingCreator } from "./ai-cs-booking";
 import { MetaInstagramError } from "./ai-cs-meta";
-import { processDueJobs, queueHealth, sendOutboundMessage, simulateConversation } from "./ai-cs-pipeline";
+import { pollInstagramInboxes, processDueJobs, queueHealth, sendOutboundMessage, simulateConversation } from "./ai-cs-pipeline";
 import {
   AiCsError,
   audit,
+  bookingRequestRows,
   conversationDetail,
   listChannels,
   listConversations,
   mapBookingRequest,
   mapSettings,
   one,
+  publicBaseUrl,
   readCatalog,
+  readLead,
   readSettings,
   reports,
   rows,
+  saveLead,
   spentUsd,
   storageError,
   type AiCsDatabase,
+  type AiCsExecutor,
 } from "./ai-cs-store";
 import { codeForHttpStatus, createApiErrorPayload, makeRequestId, type ApiErrorCode } from "./write-safety";
 import { safeServerError } from "./safe-server-log";
 
-type Ctx = { db: AiCsDatabase; actor: AiCsActor; method: string; parts: string[]; query: URLSearchParams; body: () => Promise<any> };
+type Ctx = { db: AiCsDatabase; createBooking?: AiCsBookingCreator; actor: AiCsActor; method: string; parts: string[]; query: URLSearchParams; body: () => Promise<any> };
 type Result = { status: number; data: unknown };
 
 const ok = (data: unknown, status = 200): Result => ({ status, data });
@@ -70,12 +79,12 @@ const needManage = (actor: AiCsActor) => {
   if (!actor.canManage) fail(403, "PERMISSION_DENIED", "هذه العملية لإدارة المساعد الذكي فقط");
 };
 
-export async function aiCustomerServiceRoute(request: Request, parts: string[], actor: AiCsActor | null, db: AiCsDatabase) {
+export async function aiCustomerServiceRoute(request: Request, parts: string[], actor: AiCsActor | null, db: AiCsDatabase, createBooking?: AiCsBookingCreator) {
   const requestId = makeRequestId(request.headers.get("x-request-id"));
   const headers = { "Cache-Control": "private, no-store", "x-request-id": requestId };
   if (!actor) return NextResponse.json(createApiErrorPayload({ status: 401, code: "AUTH_REQUIRED", requestId }), { status: 401, headers });
   try {
-    const result = await handle({ db, actor, method: request.method, parts, query: new URL(request.url).searchParams, body: () => request.json() });
+    const result = await handle({ db, createBooking, actor, method: request.method, parts, query: new URL(request.url).searchParams, body: () => request.json() });
     return NextResponse.json(result.data, { status: result.status, headers });
   } catch (cause) {
     let known: AiCsError | ClaudeApiError | MetaInstagramError | null = null;
@@ -141,9 +150,10 @@ async function handle(ctx: Ctx): Promise<Result> {
         webhookSecret: !!process.env.META_IG_APP_SECRET?.trim(),
         webhookVerifyToken: !!process.env.META_IG_WEBHOOK_VERIFY_TOKEN?.trim(),
         cronSecret: !!process.env.CRON_SECRET?.trim(),
-        appBaseUrl: /^https:\/\//.test(process.env.APP_BASE_URL ?? ""),
+        publicUrl: publicBaseUrl() != null,
+        scheduler: process.env.AJN_AI_CS_TICK?.trim() === "on",
       },
-      capabilities: { canReply: actor.canReply, canManage: actor.canManage },
+      capabilities: { canReply: actor.canReply, canManage: actor.canManage, canBook: actor.canBook },
     });
   }
 
@@ -344,15 +354,8 @@ async function handle(ctx: Ctx): Promise<Result> {
   // ----- booking requests -----------------------------------------------------
   if (section === "booking-requests" && !a && method === "GET") {
     const status = ctx.query.get("status") ?? "pending";
-    const list = await rows(
-      db,
-      sql`SELECT r.*, ct.display_name, ct.username, l.customer_name FROM ai_cs_booking_requests r
-          JOIN ai_cs_conversations c ON c.id = r.conversation_id JOIN ai_cs_contacts ct ON ct.id = c.contact_id
-          LEFT JOIN ai_cs_leads l ON l.conversation_id = r.conversation_id
-          WHERE ${["pending", "approved", "rejected", "cancelled"].includes(status) ? sql`r.status = ${status}` : sql`TRUE`}
-          ORDER BY r.created_at DESC LIMIT 100`,
-    );
-    return ok({ items: list.map((r) => ({ ...mapBookingRequest(r), contactName: r.customer_name || r.display_name || r.username || null })) });
+    const list = await bookingRequestRows(db, ["pending", "approved", "rejected", "cancelled"].includes(status) ? sql`r.status = ${status}` : sql`TRUE`, 100);
+    return ok({ items: list.map(mapBookingRequest) });
   }
   if (section === "booking-requests" && a && method === "POST") {
     needManage(actor);
@@ -370,6 +373,18 @@ async function handle(ctx: Ctx): Promise<Result> {
       await audit(db, actor, "ai_cs_booking_request_rejected", "ai_cs_booking_request", requestId, { note });
       return ok({ ok: true });
     }
+    if (b === "book") {
+      if (!actor.canBook) fail(403, "PERMISSION_DENIED", "إنشاء الحجز يحتاج صلاحية الحجوزات");
+      if (!ctx.createBooking) fail(503, "AI_CS_BOOKING_OFF", "إنشاء الحجز غير متاح من هذا المسار");
+      const current = await db.transaction((tx) => completeRequest(tx, requestId, expected, body?.details));
+      const booked = await bookRequest(db, ctx.createBooking!, requestId, { actor, version: current });
+      let sent: unknown = null;
+      if (body?.sendReceipt === true) {
+        const messageId = await queueBookingReceipt(db, booked, actor, null);
+        if (messageId) sent = await sendOutboundMessage(db, messageId, actor);
+      }
+      return ok({ bookingId: booked.bookingId, bookingNumber: booked.number, total: booked.total, invoicePath: booked.invoicePath, sent }, 201);
+    }
     if (b === "approve") {
       const source = body?.bookingSource === "kosha" ? "kosha" : body?.bookingSource === "service" ? "service" : fail(400, "VALIDATION_ERROR", "اختر نوع الحجز (خدمة أو كوشة)");
       const code = text(body?.trackingCode, 60, "رقم تتبع الحجز المعتمد").toUpperCase();
@@ -382,7 +397,7 @@ async function handle(ctx: Ctx): Promise<Result> {
                   FROM kosha_bookings b WHERE upper(b.tracking_code) = ${code} AND b.archived_at IS NULL`,
             );
       if (!booking) fail(404, "NOT_FOUND", "لم يُعثر على حجز معتمد بهذا الرقم؛ أنشئ الحجز من مركز الحجوزات أولاً");
-      const base = process.env.APP_BASE_URL?.replace(/\/$/, "") ?? "";
+      const base = publicBaseUrl();
       const path =
         source === "service"
           ? booking!.qr_token
@@ -395,14 +410,15 @@ async function handle(ctx: Ctx): Promise<Result> {
         db,
         sql`UPDATE ai_cs_booking_requests SET status = 'approved', decided_by = ${actor.id}, decided_at = now(), decision_note = ${text(body?.note, 500, "الملاحظة", false) || null},
               booking_source = ${source}, booking_id = ${Number(booking!.id)}, tracking_url = ${trackingUrl}, version = version + 1, updated_at = now()
-            WHERE id = ${requestId} AND status = 'pending' AND version = ${expected} RETURNING *`,
+            WHERE id = ${requestId} AND status = 'pending' AND version = ${expected} RETURNING id, conversation_id`,
       );
       if (!updated) fail(409, "STALE_DATA", "تغير الطلب أو لم يعد معلقاً");
       await db.execute(sql`UPDATE ai_cs_conversations SET classification = 'has_booking', needs_human = false, version = version + 1, updated_at = now() WHERE id = ${updated!.conversation_id}`);
       await audit(db, actor, "ai_cs_booking_request_approved", "ai_cs_booking_request", requestId, { source, bookingId: Number(booking!.id) });
       let sent: unknown = null;
-      if (body?.sendTracking === true && trackingUrl) {
-        const message = `تم اعتماد حجزك من الإدارة ✅\nتگدر تتابع حجزك من هنا: ${trackingUrl}`;
+      if (body?.sendTracking === true) {
+        // The shop server has no public address, so without a link the customer gets the booking number.
+        const message = `تم اعتماد حجزك من الإدارة ✅\n${trackingUrl ? `تگدر تتابع حجزك من هنا: ${trackingUrl}` : `رقم الحجز: ${shortBookingNumber(source, Number(booking!.id), booking!.tracking_code)}`}`;
         const inserted = await one(
           db,
           sql`INSERT INTO ai_cs_messages (conversation_id, direction, sender, body, status, staff_id, client_token)
@@ -413,7 +429,7 @@ async function handle(ctx: Ctx): Promise<Result> {
           if ((sent as any)?.status === "sent") await db.execute(sql`UPDATE ai_cs_booking_requests SET tracking_sent_at = now() WHERE id = ${requestId}`);
         }
       }
-      return ok({ request: mapBookingRequest(updated), trackingUrl, sent });
+      return ok({ request: mapBookingRequest((await bookingRequestRows(db, sql`r.id = ${requestId}`, 1))[0]), trackingUrl, sent });
     }
   }
 
@@ -504,6 +520,7 @@ async function handle(ctx: Ctx): Promise<Result> {
       catalogCategoryIds: Array.isArray(body.catalogCategoryIds)
         ? [...new Set(body.catalogCategoryIds.map(Number).filter((n: number) => Number.isSafeInteger(n) && n > 0))].slice(0, 50)
         : current.catalogCategoryIds,
+      autoBooking: typeof body.autoBooking === "boolean" ? body.autoBooking : current.autoBooking,
     };
     if (next.aiEnabled && !next.testMode && next.defaultMode === "auto" && body.confirmLive !== true)
       fail(422, "AI_CS_CONFIRM_LIVE", "تفعيل الرد التلقائي على كل الزبائن يحتاج تأكيداً صريحاً بعد نجاح الاختبار");
@@ -513,7 +530,7 @@ async function handle(ctx: Ctx): Promise<Result> {
             test_contact_ids = ${JSON.stringify(next.testContactIds)}::jsonb, daily_cap_usd = ${next.dailyCapUsd}, monthly_cap_usd = ${next.monthlyCapUsd},
             model = ${next.model}, input_usd_per_mtok = ${next.inputUsdPerMtok}, output_usd_per_mtok = ${next.outputUsdPerMtok},
             human_agent_tag = ${next.humanAgentTag}, staff_lock_minutes = ${next.staffLockMinutes}, max_images_per_reply = ${next.maxImagesPerReply},
-            catalog_category_ids = ${JSON.stringify(next.catalogCategoryIds)}::jsonb,
+            catalog_category_ids = ${JSON.stringify(next.catalogCategoryIds)}::jsonb, auto_booking = ${next.autoBooking},
             version = version + 1, updated_by = ${actor.id}, updated_at = now()
           WHERE id = 1 AND version = ${expected} RETURNING *`,
     );
@@ -544,13 +561,14 @@ async function handle(ctx: Ctx): Promise<Result> {
       modeOverride,
       enabled: body?.enabled === true,
       brandNote: text(body?.brandNote, 1000, "وصف الحساب", false),
+      inboxMode: body?.inboxMode === "webhook" ? "webhook" : "poll",
     };
     if (!a) {
       const created = await one(
         db,
-        sql`INSERT INTO ai_cs_channels (platform, label, username, external_account_id, api_host, page_id, token_env, mode_override, enabled, brand_note, created_by)
+        sql`INSERT INTO ai_cs_channels (platform, label, username, external_account_id, api_host, page_id, token_env, mode_override, enabled, brand_note, inbox_mode, created_by)
             VALUES (${platform}, ${values.label}, ${values.username}, ${values.account}, ${values.apiHost}, ${values.pageId}, ${values.tokenEnv},
-                    ${values.modeOverride}, ${values.enabled}, ${values.brandNote}, ${actor.id}) RETURNING id`,
+                    ${values.modeOverride}, ${values.enabled}, ${values.brandNote}, ${values.inboxMode}, ${actor.id}) RETURNING id`,
       );
       await audit(db, actor, "ai_cs_channel_created", "ai_cs_channel", Number(created!.id), { ...values });
       return ok({ id: Number(created!.id) }, 201);
@@ -559,7 +577,10 @@ async function handle(ctx: Ctx): Promise<Result> {
     const updated = await one(
       db,
       sql`UPDATE ai_cs_channels SET label = ${values.label}, username = ${values.username}, external_account_id = ${values.account}, api_host = ${values.apiHost},
-            page_id = ${values.pageId}, token_env = ${values.tokenEnv}, mode_override = ${values.modeOverride}, enabled = ${values.enabled}, brand_note = ${values.brandNote},
+            page_id = ${values.pageId}, token_env = ${values.tokenEnv}, mode_override = ${values.modeOverride}, enabled = ${values.enabled}, brand_note = ${values.brandNote}, inbox_mode = ${values.inboxMode},
+            -- Switched on again, or pointed at another account: start from now, never answer what came before.
+            poll_since = CASE WHEN enabled AND external_account_id = ${values.account} AND inbox_mode = ${values.inboxMode} THEN poll_since END,
+            poll_error = NULL,
             version = version + 1, updated_at = now()
           WHERE id = ${channelId} AND version = ${version(body?.version)} RETURNING id`,
     );
@@ -588,7 +609,8 @@ async function handle(ctx: Ctx): Promise<Result> {
 
   if (section === "process-queue" && method === "POST") {
     needManage(actor);
-    const summary = await processDueJobs(db, { limit: 10, budgetMs: 20_000 });
+    const inbox = await pollInstagramInboxes(db, { budgetMs: 15_000 });
+    const summary = { ...(await processDueJobs(db, { limit: 10, budgetMs: 20_000, createBooking: ctx.createBooking })), inbox };
     await audit(db, actor, "ai_cs_queue_processed", "ai_cs_settings", 1, summary);
     return ok(summary);
   }
@@ -602,4 +624,28 @@ async function handle(ctx: Ctx): Promise<Result> {
   }
 
   return fail(404, "NOT_FOUND", "المسار غير موجود");
+}
+
+/** Fill what the customer did not write (name, phone, occasion…) before booking. Returns the request version to book. */
+async function completeRequest(tx: AiCsExecutor, requestId: number, expected: number, details: any): Promise<number> {
+  const request = await one(tx, sql`SELECT conversation_id FROM ai_cs_booking_requests WHERE id = ${requestId} AND status = 'pending' AND version = ${expected} FOR UPDATE`);
+  if (!request) fail(409, "STALE_DATA", "تغير الطلب أو لم يعد معلقاً؛ حدّث الصفحة");
+  if (!details || typeof details !== "object") return expected;
+  const conversationId = Number(request!.conversation_id);
+  const eventDate = text(details.eventDate, 10, "تاريخ المناسبة", false) || null;
+  if (eventDate && !/^\d{4}-\d{2}-\d{2}$/.test(eventDate)) fail(400, "VALIDATION_ERROR", "تاريخ المناسبة غير صحيح");
+  const eventLocation = text(details.eventLocation, 300, "المكان", false) || null;
+  await saveLead(
+    tx,
+    conversationId,
+    mergeLead(await readLead(tx, conversationId), {
+      customerName: text(details.customerName, 120, "اسم الزبون", false),
+      phone: text(details.phone, 20, "رقم الموبايل", false),
+      eventType: normalizeBookingEventType(details.eventType),
+      eventDate,
+      eventLocation,
+    }),
+  );
+  await tx.execute(sql`UPDATE ai_cs_booking_requests SET event_date = coalesce(${eventDate}::date, event_date), event_location = coalesce(${eventLocation}, event_location), version = version + 1, updated_at = now() WHERE id = ${requestId}`);
+  return expected + 1;
 }

@@ -1,5 +1,5 @@
 import { db } from "@workspace/db";
-import { after, NextResponse } from "next/server";
+import { after, NextResponse, type NextRequest } from "next/server";
 import { verifyMetaSignature } from "@/server/ai-cs-meta";
 import { ingestInstagramWebhook, processDueJobs } from "@/server/ai-cs-pipeline";
 import type { AiCsDatabase } from "@/server/ai-cs-store";
@@ -25,7 +25,7 @@ export async function GET(req: Request) {
  * anything is parsed; events are stored idempotently and answered by the
  * queue after the 200 response, so Meta never waits for Claude.
  */
-export async function POST(req: Request) {
+export async function POST(req: NextRequest) {
   const requestId = makeRequestId(req.headers.get("x-request-id"));
   try {
     const raw = await req.text();
@@ -35,7 +35,8 @@ export async function POST(req: Request) {
     const summary = await ingestInstagramWebhook(db as unknown as AiCsDatabase, JSON.parse(raw));
     after(async () => {
       try {
-        await processDueJobs(db as unknown as AiCsDatabase, { limit: 10, budgetMs: 40_000 });
+        const { aiCustomerServiceBookingCreator } = await import("@/server/api");
+        await processDueJobs(db as unknown as AiCsDatabase, { limit: 10, budgetMs: 40_000, createBooking: aiCustomerServiceBookingCreator(req) });
       } catch (cause) {
         console.error("AJN Instagram queue run failed", { requestId, error: safeServerError(cause) });
       }
