@@ -580,6 +580,7 @@ export const NAV: NavItem[] = [
     perm: "customers",
   },
   { href: "/admin/customer-followups", label: "متابعة المناسبات والإرسال الجماعي", icon: MessageCircle, perm: "customers", anyPerm: ["customers", "tasks"] },
+  { href: "/admin/ai-customer-service", label: "AJN AI – خدمة الزبائن الذكية", icon: Bot, perm: "ai_cs.view", anyPerm: ["ai_cs.view", "ai_cs.reply", "ai_cs.manage"] },
   {
     href: "/admin/customer-hub",
     label: "البحث الذكي عن العملاء",
@@ -989,7 +990,7 @@ const NAV_GROUPS: NavGroup[] = [
     icon: Camera,
     items: [navItem("/admin/photography-operations"), navItem("/admin/photography-production"), navItem("/admin/albums")],
   },
-  { id: "customers", label: "العملاء", icon: Users, items: [navItem("/admin/customers"), navItem("/admin/customer-hub"), navItem("/admin/customer-followups")] },
+  { id: "customers", label: "العملاء", icon: Users, items: [navItem("/admin/customers"), navItem("/admin/customer-hub"), navItem("/admin/customer-followups"), navItem("/admin/ai-customer-service")] },
   {
     id: "sales",
     label: "المبيعات والفواتير",

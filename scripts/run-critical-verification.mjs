@@ -34,6 +34,8 @@ const steps = [
   ["Graduation group confirmation navigation", "pnpm", ["run", "test:graduation-group-step-flow"]],
   ["Calendar event target", "pnpm", ["run", "test:calendar-event-target"]],
   ["Customer followup scope, canonical booking conversion and simple UI", "pnpm", ["run", "test:customer-followups"]],
+  ["AJN AI customer service: Meta webhook, Claude guards, modes, window, caps and permissions", "pnpm", ["run", "test:ai-customer-service"]],
+  ["AJN AI customer service PostgreSQL pipeline (isolated schema)", "pnpm", ["run", "test:ai-customer-service-db"]],
   ["Occasion messaging templates and signed provider delivery", "pnpm", ["run", "test:event-messaging"]],
   ["Occasion campaigns PostgreSQL concurrency and consent", "pnpm", ["run", "test:event-messaging-db"]],
   ["Booking center read preflight", "pnpm", ["run", "test:booking-center-read"]],

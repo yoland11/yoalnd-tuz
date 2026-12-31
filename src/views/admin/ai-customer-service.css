@@ -1,0 +1,35 @@
+/* AJN AI customer service — group dark olive identity, scoped to this module only.
+   The site's dark appearance is the [data-ajn-appearance="alt"] marker on <html>. */
+.ajn-ai-cs {
+  --primary: 78 33% 24%;
+  --primary-foreground: 60 33% 97%;
+  --ring: 78 30% 32%;
+  --accent: 78 26% 90%;
+  --accent-foreground: 78 40% 16%;
+  --ajn-olive: 78 33% 24%;
+  --ajn-olive-soft: 78 26% 94%;
+  --ajn-bubble-in: 0 0% 100%;
+  --ajn-bubble-ai: 78 30% 92%;
+  --ajn-bubble-staff: 205 60% 94%;
+}
+[data-ajn-appearance="alt"] .ajn-ai-cs,
+.dark .ajn-ai-cs {
+  --primary: 78 34% 52%;
+  --primary-foreground: 78 45% 8%;
+  --ring: 78 30% 46%;
+  --accent: 78 20% 20%;
+  --accent-foreground: 78 30% 90%;
+  --ajn-olive: 78 34% 52%;
+  --ajn-olive-soft: 78 18% 15%;
+  --ajn-bubble-in: 220 12% 16%;
+  --ajn-bubble-ai: 78 20% 19%;
+  --ajn-bubble-staff: 205 30% 20%;
+}
+.ajn-ai-cs .ajn-olive-soft { background-color: hsl(var(--ajn-olive-soft)); }
+.ajn-ai-cs .ajn-bubble-in { background-color: hsl(var(--ajn-bubble-in)); }
+.ajn-ai-cs .ajn-bubble-ai { background-color: hsl(var(--ajn-bubble-ai)); }
+.ajn-ai-cs .ajn-bubble-staff { background-color: hsl(var(--ajn-bubble-staff)); }
+.ajn-ai-cs .ajn-thread { height: calc(100dvh - 21rem); min-height: 22rem; }
+@media (max-width: 1023px) {
+  .ajn-ai-cs .ajn-thread { height: calc(100dvh - 18rem); }
+}
